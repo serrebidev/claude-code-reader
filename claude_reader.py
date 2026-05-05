@@ -72,6 +72,68 @@ def announce(text: str) -> None:
 CLAUDE_BIN = "claude"
 PREVIEW_LEN = 140
 
+# Common install locations to check when `claude` isn't on PATH.
+# macOS GUI apps launched from Finder/Dock inherit a minimal PATH
+# (/usr/bin:/bin:/usr/sbin:/sbin) and miss Homebrew, nvm, the official
+# ~/.claude/local installer, etc. Windows GUI apps usually inherit the
+# user PATH, but installs to non-default npm prefixes can still miss it.
+def _fallback_claude_paths() -> tuple[Path, ...]:
+    home = Path.home()
+    if platform.system() == "Windows":
+        appdata = os.environ.get("APPDATA", str(home / "AppData" / "Roaming"))
+        local_appdata = os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local"))
+        candidates: list[Path] = []
+        for name in ("claude.cmd", "claude.exe", "claude.ps1"):
+            candidates.extend([
+                Path(appdata) / "npm" / name,
+                home / ".claude" / "local" / name,
+                home / ".volta" / "bin" / name,
+                Path(local_appdata) / "Programs" / "claude" / name,
+            ])
+        return tuple(candidates)
+    return (
+        home / ".claude" / "local" / "claude",
+        Path("/opt/homebrew/bin/claude"),
+        Path("/usr/local/bin/claude"),
+        home / ".npm-global" / "bin" / "claude",
+        home / ".volta" / "bin" / "claude",
+    )
+
+
+def _find_claude() -> Optional[str]:
+    """Locate the `claude` binary even when launched from a GUI app.
+
+    Order: PATH, well-known install locations, then (POSIX only) the user's
+    login shell so any custom PATH from .zprofile / .bash_profile is honored.
+    """
+    binary = shutil.which(CLAUDE_BIN)
+    if binary:
+        return binary
+
+    for candidate in _fallback_claude_paths():
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+
+    # Login-shell fallback only makes sense on POSIX systems with a real shell.
+    if platform.system() == "Windows":
+        return None
+    shell = os.environ.get("SHELL")
+    if shell and os.path.isfile(shell):
+        try:
+            result = subprocess.run(
+                [shell, "-l", "-c", "command -v claude"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode == 0 and result.stdout.strip():
+            path = result.stdout.strip().splitlines()[-1]
+            if path and os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
+
 AUTH_ERROR_MARKERS = (
     "not logged in",
     "not authenticated",
@@ -167,7 +229,7 @@ class ClaudeWorker(threading.Thread):
             self._on_done()
 
     def _do_run(self) -> None:
-        binary = shutil.which(CLAUDE_BIN)
+        binary = _find_claude()
         if binary is None:
             self._on_failed("Claude Code not installed. Install from claude.com/claude-code")
             return
@@ -175,6 +237,14 @@ class ClaudeWorker(threading.Thread):
         cmd = [binary, "-p", self._prompt, "--output-format", "stream-json", "--verbose"]
         if self._session_id:
             cmd.extend(["--resume", self._session_id])
+
+        # Make sure the binary's directory is on PATH for the subprocess —
+        # `claude` is typically a shim that needs to find `node` (often a
+        # sibling in the same Homebrew/npm bin dir).
+        env = os.environ.copy()
+        bin_dir = os.path.dirname(binary)
+        if bin_dir and bin_dir not in env.get("PATH", "").split(os.pathsep):
+            env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
 
         try:
             self._proc = subprocess.Popen(
@@ -184,6 +254,7 @@ class ClaudeWorker(threading.Thread):
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
+                env=env,
             )
         except OSError as exc:
             self._on_failed(f"Failed to launch Claude Code: {exc}")
