@@ -1,0 +1,90 @@
+name: Build app
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-mac:
+    name: Build macOS .dmg
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build .app
+        run: |
+          pyinstaller \
+            --windowed \
+            --noconfirm \
+            --name "Claude Code Reader" \
+            --osx-bundle-identifier "com.claudereader.app" \
+            claude_reader.py
+
+      - name: Package as .dmg
+        run: |
+          hdiutil create \
+            -volname "Claude Code Reader" \
+            -srcfolder "dist/Claude Code Reader.app" \
+            -ov -format UDZO \
+            "dist/Claude Code Reader.dmg"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Claude Code Reader-macOS
+          path: dist/Claude Code Reader.dmg
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Claude Code Reader.dmg
+
+  build-windows:
+    name: Build Windows .exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build .exe
+        run: |
+          pyinstaller --onefile --windowed --noconfirm --name "Claude Code Reader" claude_reader.py
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Claude Code Reader-Windows
+          path: "dist/Claude Code Reader.exe"
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: "dist/Claude Code Reader.exe"

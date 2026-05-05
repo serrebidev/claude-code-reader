@@ -1,0 +1,2 @@
+wxPython>=4.2
+pyobjc-framework-Cocoa>=10; sys_platform == "darwin"
