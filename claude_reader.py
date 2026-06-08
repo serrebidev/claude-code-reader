@@ -5,10 +5,16 @@ the responses list is a real NSTableView (the same widget Finder uses), which
 VoiceOver reads cleanly with no interaction quirks. On Windows the same code
 uses Win32 widgets that NVDA / JAWS handle natively.
 
-Multi-session: the main window hosts a wx.Notebook with one tab per project
-directory. Each tab owns its own conversation (session_id, prompt, responses
-list) and its subprocess runs with that directory as cwd, mirroring how a
-user would open multiple terminal sessions in different project folders.
+v2 segments each assistant turn into navigable *rows* (a header, one row per
+paragraph / heading / list / quote, and one pristine row per fenced code block)
+via the keystone parser in ``markdown_rows``. The flat list of rows sits above
+the prompt box; arrowing Up from the prompt enters the newest row and Down off
+the newest row returns to the prompt.
+
+Multi-session: the main window hosts a notebook with one tab per conversation.
+Each tab owns its own conversation (session_id, prompt, rows) and its subprocess
+runs with that directory as cwd, mirroring how a user would open multiple
+terminal sessions in different project folders.
 """
 
 from __future__ import annotations
@@ -22,9 +28,11 @@ import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, List, Optional
 
 import wx
+
+from markdown_rows import Row, parse_response, reassemble
 
 # Optional macOS-only path for posting NSAccessibility announcements so
 # VoiceOver speaks a label when focus enters fields it would otherwise
@@ -49,7 +57,12 @@ else:
 
 
 def announce(text: str) -> None:
-    """Speak `text` via the screen reader without stealing focus."""
+    """Speak `text` via the screen reader without stealing focus.
+
+    macOS uses the NSAccessibility announcement API. On other platforms this is
+    a no-op; callers also mirror the message to the status bar so NVDA / JAWS
+    users have a fallback they can point their review cursor at.
+    """
     if not _MAC_ANNOUNCE:
         return
     app = NSApp()
@@ -70,7 +83,7 @@ def announce(text: str) -> None:
 
 
 CLAUDE_BIN = "claude"
-PREVIEW_LEN = 140
+
 
 # Common install locations to check when `claude` isn't on PATH.
 # macOS GUI apps launched from Finder/Dock inherit a minimal PATH
@@ -134,6 +147,7 @@ def _find_claude() -> Optional[str]:
                 return path
     return None
 
+
 AUTH_ERROR_MARKERS = (
     "not logged in",
     "not authenticated",
@@ -160,21 +174,191 @@ def _looks_like_auth_error(text: str) -> bool:
     return any(marker in lowered for marker in AUTH_ERROR_MARKERS)
 
 
-def _flatten(text: str) -> str:
-    return " ".join(text.split())
-
-
-def _preview(text: str, limit: int = PREVIEW_LEN) -> str:
-    flat = _flatten(text)
-    if len(flat) <= limit:
-        return flat
-    return flat[: limit - 1].rstrip() + "…"
-
-
 def _short_label(path: str) -> str:
     """Tab label: directory basename, or full path if at the filesystem root."""
     name = Path(path).name
     return name or path
+
+
+def _config_dir() -> Path:
+    if platform.system() == "Windows":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "claude-reader"
+    return Path.home() / ".config" / "claude-reader"
+
+
+def _config_path() -> Path:
+    return _config_dir() / "config.json"
+
+
+def _load_config() -> dict:
+    try:
+        with open(_config_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_config(cfg: dict) -> None:
+    try:
+        _config_dir().mkdir(parents=True, exist_ok=True)
+        with open(_config_path(), "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2)
+    except OSError:
+        pass
+
+
+def _list_projects(base: str) -> List[tuple[str, str]]:
+    """Immediate, non-hidden subfolders of `base` as (name, full_path), sorted."""
+    try:
+        entries = sorted(os.listdir(base), key=str.lower)
+    except OSError:
+        return []
+    projects: List[tuple[str, str]] = []
+    for name in entries:
+        if name.startswith("."):
+            continue
+        full = os.path.join(base, name)
+        if os.path.isdir(full):
+            projects.append((name, full))
+    return projects
+
+
+def _resource_dir() -> str:
+    """Directory holding bundled resources (EarCons, etc.).
+
+    PyInstaller unpacks data files to ``sys._MEIPASS`` at runtime; from source
+    it's just the script's own directory.
+    """
+    base = getattr(sys, "_MEIPASS", None)
+    return base if base else os.path.dirname(os.path.abspath(__file__))
+
+
+class Earcons:
+    """Non-speech audio cues.
+
+    Three cues: a one-shot when a prompt is sent, a looping cue while a request
+    is in flight, and a one-shot when the response arrives. Uses only the
+    platform's built-in player so there's no third-party audio dependency:
+    ``winsound`` on Windows (native async + loop), ``afplay`` on macOS (looped
+    by re-spawning in a daemon thread). Missing files are silently ignored.
+    """
+
+    def __init__(self, folder: str):
+        self._folder = folder
+        self._system = platform.system()
+        self.send = self._resolve("send")
+        self.received = self._resolve("received", "Recieved")
+        self.in_progress = self._resolve("in-progress", "in_progress")
+        self._loop_stop = threading.Event()
+        self._loop_thread: Optional[threading.Thread] = None
+        self._loop_proc: Optional[subprocess.Popen] = None
+
+    def _resolve(self, *basenames: str) -> Optional[str]:
+        for name in basenames:
+            for ext in (".wav", ".ogg", ".aiff", ".aif", ".mp3"):
+                path = os.path.join(self._folder, name + ext)
+                if os.path.isfile(path):
+                    return path
+        return None
+
+    def _unix_player(self) -> Optional[list]:
+        if self._system == "Darwin":
+            return ["afplay"]
+        for player in ("paplay", "aplay", "ffplay"):
+            found = shutil.which(player)
+            if found:
+                return [found] + (["-nodisp", "-autoexit"] if player == "ffplay" else [])
+        return None
+
+    def _play_once(self, path: Optional[str]) -> None:
+        if not path:
+            return
+        try:
+            if self._system == "Windows":
+                import winsound
+
+                winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            else:
+                player = self._unix_player()
+                if player:
+                    subprocess.Popen(
+                        player + [path],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+        except Exception:
+            pass
+
+    def play_send(self) -> None:
+        self._play_once(self.send)
+
+    def play_received(self) -> None:
+        self.stop_progress()
+        self._play_once(self.received)
+
+    def start_progress(self) -> None:
+        self.stop_progress()
+        if not self.in_progress:
+            return
+        if self._system == "Windows":
+            try:
+                import winsound
+
+                winsound.PlaySound(
+                    self.in_progress,
+                    winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP,
+                )
+            except Exception:
+                pass
+            return
+        self._loop_stop.clear()
+        self._loop_thread = threading.Thread(target=self._loop_unix, daemon=True)
+        self._loop_thread.start()
+
+    def _loop_unix(self) -> None:
+        player = self._unix_player()
+        if not player:
+            return
+        while not self._loop_stop.is_set():
+            try:
+                self._loop_proc = subprocess.Popen(
+                    player + [self.in_progress],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self._loop_proc.wait()
+            except Exception:
+                break
+
+    def stop_progress(self) -> None:
+        if self._system == "Windows":
+            try:
+                import winsound
+
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            except Exception:
+                pass
+            return
+        self._loop_stop.set()
+        proc = self._loop_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        self._loop_proc = None
+
+
+def _copy_to_clipboard(text: str) -> bool:
+    if wx.TheClipboard.Open():
+        try:
+            wx.TheClipboard.SetData(wx.TextDataObject(text))
+            return True
+        finally:
+            wx.TheClipboard.Close()
+    return False
 
 
 @dataclass
@@ -337,8 +521,12 @@ class ClaudeWorker(threading.Thread):
         self._on_complete("".join(text_parts).strip())
 
 
-class ResponseDialog(wx.Dialog):
-    """Modal read-only viewer for a single response. Esc closes."""
+class ReadView(wx.Dialog):
+    """Modal read-only viewer for a single row's payload. Esc closes.
+
+    Focus moves into the text area so the user can review line by line, spell
+    words, and select / copy normally with Ctrl+A / Ctrl+C.
+    """
 
     def __init__(self, parent: wx.Window, text: str, title: str):
         super().__init__(
@@ -353,7 +541,7 @@ class ResponseDialog(wx.Dialog):
             value=text,
             style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP | wx.TE_RICH2,
         )
-        viewer.SetName("Response text")
+        viewer.SetName(title)
         viewer.SetInsertionPoint(0)
 
         sizer = wx.BoxSizer(wx.VERTICAL)
@@ -371,11 +559,14 @@ class ResponseDialog(wx.Dialog):
 
 
 class SessionPanel(wx.Panel):
-    """One conversation tab — owns its session_id, turns, and worker.
+    """One conversation tab — owns its session_id, rows, and worker.
 
-    `on_status(text)` is called whenever this panel wants to update the
-    frame-level status bar; the frame decides whether to actually display
-    it (only the active tab's status is shown).
+    Layout, top to bottom: working-directory label, search box, the flat list of
+    rows (oldest at top, newest at bottom), the multi-line prompt box, the Send
+    button. Focus starts in the prompt; Up from the prompt enters the newest
+    row; Down off the newest row returns to the prompt.
+
+    `on_status(panel, text)` lets the frame show only the active tab's status.
     """
 
     def __init__(
@@ -383,37 +574,23 @@ class SessionPanel(wx.Panel):
         parent: wx.Window,
         cwd: str,
         on_status: Callable[["SessionPanel", str], None],
+        earcons: "Earcons",
     ):
         super().__init__(parent)
         self.cwd = cwd
         self._on_status = on_status
+        self._earcons = earcons
         self.last_status = "Ready"
 
-        self._turns: list[Turn] = []
+        self._turns: List[Turn] = []
+        self._rows: List[Row] = []  # every row across every response, in order
+        self._displayed: List[Row] = []  # rows currently shown (after search)
+        self._response_count = 0
         self._session_id: Optional[str] = None
         self._worker: Optional[ClaudeWorker] = None
-        # Maps the visible row index -> (response_number, full_text).
-        self._displayed: list[tuple[int, str]] = []
 
         cwd_label = wx.StaticText(self, label=f"Working directory: {cwd}")
         cwd_label.SetName("Working directory")
-
-        prompt_label = wx.StaticText(self, label="Prompt:")
-        self.prompt = wx.TextCtrl(
-            self,
-            style=wx.TE_MULTILINE | wx.TE_PROCESS_ENTER,
-        )
-        self.prompt.SetName("Prompt")
-        self.prompt.SetHint("Type your prompt here. Enter to send, Shift+Enter for newline.")
-        self.prompt.Bind(wx.EVT_KEY_DOWN, self._on_prompt_key)
-        self.prompt.Bind(wx.EVT_SET_FOCUS, self._on_prompt_focus)
-        char_h = self.prompt.GetCharHeight()
-        self.prompt.SetMinSize((-1, char_h * 5 + 8))
-
-        self.send_btn = wx.Button(self, label="Send")
-        self.send_btn.SetName("Send")
-        self.send_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_send())
-        self.send_btn.Bind(wx.EVT_KEY_DOWN, self._on_send_key)
 
         search_label = wx.StaticText(self, label="Search responses:")
         self.search = wx.TextCtrl(self, style=wx.TE_PROCESS_ENTER)
@@ -425,17 +602,47 @@ class SessionPanel(wx.Panel):
         self.responses = wx.ListBox(self, style=wx.LB_SINGLE | wx.LB_NEEDED_SB)
         self.responses.SetName("Responses")
         self.responses.Bind(wx.EVT_LISTBOX_DCLICK, self._on_list_activate)
+        self.responses.Bind(wx.EVT_LISTBOX, self._on_list_select)
         self.responses.Bind(wx.EVT_KEY_DOWN, self._on_list_key)
+
+        # Read-only, word-wrapped mirror of the focused row's full text. The
+        # list label is read in full by the screen reader; this pane shows the
+        # same text wrapped for sighted / low-vision viewing (and the full code
+        # of a code row, which the list summarises as "Code, …, N lines").
+        detail_label = wx.StaticText(self, label="Selected row:")
+        self.detail = wx.TextCtrl(
+            self,
+            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_BESTWRAP,
+        )
+        self.detail.SetName("Selected row text")
+        detail_char_h = self.detail.GetCharHeight()
+        self.detail.SetMinSize((-1, detail_char_h * 5 + 8))
+
+        prompt_label = wx.StaticText(self, label="Prompt:")
+        self.prompt = wx.TextCtrl(self, style=wx.TE_MULTILINE | wx.TE_PROCESS_ENTER)
+        self.prompt.SetName("Prompt")
+        self.prompt.SetHint("Type your prompt. Enter to send, Shift+Enter for newline, Up to enter responses.")
+        self.prompt.Bind(wx.EVT_KEY_DOWN, self._on_prompt_key)
+        self.prompt.Bind(wx.EVT_SET_FOCUS, self._on_prompt_focus)
+        char_h = self.prompt.GetCharHeight()
+        self.prompt.SetMinSize((-1, char_h * 5 + 8))
+
+        self.send_btn = wx.Button(self, label="Send")
+        self.send_btn.SetName("Send")
+        self.send_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_send())
+        self.send_btn.Bind(wx.EVT_KEY_DOWN, self._on_send_key)
 
         sizer = wx.BoxSizer(wx.VERTICAL)
         sizer.Add(cwd_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-        sizer.Add(prompt_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-        sizer.Add(self.prompt, 0, wx.EXPAND | wx.ALL, 6)
-        sizer.Add(self.send_btn, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
         sizer.Add(search_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
         sizer.Add(self.search, 0, wx.EXPAND | wx.ALL, 6)
         sizer.Add(responses_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
         sizer.Add(self.responses, 1, wx.EXPAND | wx.ALL, 6)
+        sizer.Add(detail_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
+        sizer.Add(self.detail, 0, wx.EXPAND | wx.ALL, 6)
+        sizer.Add(prompt_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
+        sizer.Add(self.prompt, 0, wx.EXPAND | wx.ALL, 6)
+        sizer.Add(self.send_btn, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
         self.SetSizer(sizer)
 
     # ----- Focus helpers -----
@@ -445,10 +652,32 @@ class SessionPanel(wx.Panel):
     def focus_search(self) -> None:
         self.search.SetFocus()
 
+    def _focus_row(self, index: int) -> None:
+        count = self.responses.GetCount()
+        if count == 0:
+            return
+        index = max(0, min(index, count - 1))
+        self.responses.SetSelection(index)
+        self._update_detail(index)
+        self.responses.SetFocus()
+
+    def _update_detail(self, sel: int) -> None:
+        """Mirror the focused row's full text into the wrapped detail pane."""
+        if 0 <= sel < len(self._displayed):
+            self.detail.ChangeValue(self._displayed[sel].payload)
+            self.detail.SetInsertionPoint(0)
+        else:
+            self.detail.ChangeValue("")
+
     # ----- Status forwarding -----
     def _set_status(self, text: str) -> None:
         self.last_status = text
         self._on_status(self, text)
+
+    def _announce(self, text: str) -> None:
+        """Speak a confirmation and mirror it to the status bar as a fallback."""
+        announce(text)
+        self._set_status(text)
 
     # ----- Prompt focus / key handling -----
     def _on_prompt_focus(self, event: wx.FocusEvent) -> None:
@@ -463,6 +692,14 @@ class SessionPanel(wx.Panel):
                 return
             self._on_send()
             return
+        if key == wx.WXK_UP:
+            # Enter the newest row, but only when the caret is on the first line
+            # so ordinary multi-line cursor movement still works.
+            ip = self.prompt.GetInsertionPoint()
+            on_first_line = "\n" not in self.prompt.GetRange(0, ip)
+            if on_first_line and self.responses.GetCount() > 0:
+                self._focus_row(self.responses.GetCount() - 1)
+                return
         event.Skip()
 
     def _on_send_key(self, event: wx.KeyEvent) -> None:
@@ -487,6 +724,10 @@ class SessionPanel(wx.Panel):
 
         self._set_status("Sending...")
         self.send_btn.Disable()
+        # Earcons: a one-shot "send", then loop "in progress" until the
+        # response arrives (or the request fails).
+        self._earcons.play_send()
+        self._earcons.start_progress()
 
         self._worker = ClaudeWorker(
             prompt,
@@ -505,17 +746,27 @@ class SessionPanel(wx.Panel):
             self._session_id = session_id
 
     def _on_response_complete(self, text: str) -> None:
+        # Stop the in-progress loop and play the "received" cue.
+        self._earcons.play_received()
         if self._turns:
             self._turns[-1].response = text
+        self._response_count += 1
+        new_rows = parse_response(text, self._response_count)
+        self._rows.extend(new_rows)
         self._refresh_list()
-        self._set_status("Response received")
+        # Announce the new response and leave a selection on its header so the
+        # user can arrow straight into it from the prompt.
+        self._set_status(f"Response {self._response_count} received, {len(new_rows) - 1} segments")
 
     def _on_failed(self, message: str) -> None:
+        self._earcons.stop_progress()
         if self._turns and not self._turns[-1].response:
             self._turns.pop()
         self._set_status(f"Error: {message}")
 
     def _on_worker_finished(self) -> None:
+        # Safety net: make sure the loop is never left running.
+        self._earcons.stop_progress()
         if self.send_btn:
             self.send_btn.Enable()
         self._worker = None
@@ -523,21 +774,17 @@ class SessionPanel(wx.Panel):
     # ----- List + filter -----
     def _refresh_list(self) -> None:
         term = self.search.GetValue().strip().lower()
-        responses = [t.response for t in self._turns if t.response]
-        total = len(responses)
-
-        labels: list[str] = []
+        labels: List[str] = []
         self._displayed = []
-        for index, text in enumerate(responses, start=1):
-            if term and term not in text.lower():
+        for row in self._rows:
+            if term and term not in row.payload.lower() and term not in row.label.lower():
                 continue
-            labels.append(f"Response {index}: {_preview(text)}")
-            self._displayed.append((index, text))
-
+            labels.append(row.label)
+            self._displayed.append(row)
         self.responses.Set(labels)
-
+        self._update_detail(self.responses.GetSelection())
         if term:
-            self._set_status(f"Showing {len(self._displayed)} of {total} responses")
+            self._set_status(f"Showing {len(self._displayed)} of {len(self._rows)} rows")
 
     def _apply_filter(self) -> None:
         term = self.search.GetValue().strip()
@@ -547,27 +794,84 @@ class SessionPanel(wx.Panel):
 
     def _on_list_key(self, event: wx.KeyEvent) -> None:
         key = event.GetKeyCode()
+        sel = self.responses.GetSelection()
+
         if key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-            sel = self.responses.GetSelection()
             if sel != wx.NOT_FOUND:
-                self._open_response(sel)
+                self._open_row(sel)
+            return
+
+        if key == wx.WXK_DOWN:
+            # Down off the newest (last) row returns to the prompt box.
+            if sel != wx.NOT_FOUND and sel == self.responses.GetCount() - 1:
+                self.prompt.SetFocus()
                 return
+            event.Skip()
+            return
+
+        # Plain 'c' copies the row; Shift+C copies the whole response. Modifier
+        # combos (Cmd/Ctrl/Alt + C) fall through to the platform default.
+        if key == ord("C") and not event.CmdDown() and not event.ControlDown() and not event.AltDown():
+            if sel != wx.NOT_FOUND:
+                if event.ShiftDown():
+                    self._copy_response(sel)
+                else:
+                    self._copy_row(sel)
+            return
+
         event.Skip()
 
     def _on_list_activate(self, event: wx.CommandEvent) -> None:
-        self._open_response(event.GetSelection())
+        self._open_row(event.GetSelection())
 
-    def _open_response(self, sel: int) -> None:
+    def _on_list_select(self, event: wx.CommandEvent) -> None:
+        event.Skip()
+        self._update_detail(event.GetSelection())
+
+    # ----- Row actions -----
+    def _open_row(self, sel: int) -> None:
         if not (0 <= sel < len(self._displayed)):
             return
-        index, text = self._displayed[sel]
-        dlg = ResponseDialog(self, text, f"Response {index}")
+        row = self._displayed[sel]
+        title = row.label if row.kind != "header" else f"Response {row.response_number}"
+        dlg = ReadView(self, row.payload, title)
         try:
             dlg.ShowModal()
         finally:
             dlg.Destroy()
-        self.responses.SetFocus()
-        self.responses.SetSelection(sel)
+        self._focus_row(sel)
+
+    def _copy_row(self, sel: int) -> None:
+        if not (0 <= sel < len(self._displayed)):
+            return
+        row = self._displayed[sel]
+        if not _copy_to_clipboard(row.payload):
+            self._set_status("Error: Could not access clipboard")
+            return
+        self._announce(self._copy_message(row))
+
+    def _copy_response(self, sel: int) -> None:
+        if not (0 <= sel < len(self._displayed)):
+            return
+        row = self._displayed[sel]
+        text = reassemble(self._rows, row.response_number)
+        if not _copy_to_clipboard(text):
+            self._set_status("Error: Could not access clipboard")
+            return
+        self._announce(f"Copied whole response {row.response_number}")
+
+    @staticmethod
+    def _copy_message(row: Row) -> str:
+        if row.kind == "code":
+            n = row.payload.count("\n") + 1 if row.payload else 0
+            unit = "line" if n == 1 else "lines"
+            if row.language:
+                return f"Copied {n} {unit} of {row.language}"
+            return f"Copied {n} {unit} of code"
+        if row.kind == "header":
+            return f"Copied response {row.response_number}"
+        names = {"heading": "heading", "list": "list", "quote": "quote"}
+        return f"Copied {names.get(row.kind, 'paragraph')}"
 
     # ----- Cleanup hook -----
     def cancel_worker(self) -> None:
@@ -578,18 +882,38 @@ class SessionPanel(wx.Panel):
 
 class MainFrame(wx.Frame):
     def __init__(self, initial_cwd: str):
-        super().__init__(None, title="Claude Code Reader", size=(900, 720))
+        super().__init__(None, title="Claude Code Reader", size=(900, 760))
+
+        # Shared audio cues (send / in-progress loop / received).
+        self.earcons = Earcons(os.path.join(_resource_dir(), "EarCons"))
+
+        # Remembered "Projects folder" — the parent folder that holds the
+        # user's project directories. New Session lists its subfolders.
+        cfg = _load_config()
+        pf = cfg.get("projects_folder")
+        self._projects_folder: Optional[str] = pf if pf and os.path.isdir(pf) else None
 
         # ----- Menu bar (gives us standard Cmd+T / Cmd+W on Mac) -----
         menubar = wx.MenuBar()
         file_menu = wx.Menu()
-        new_item = file_menu.Append(wx.ID_NEW, "&New Session\tCtrl+T", "Open a new session in a chosen directory")
+        new_item = file_menu.Append(
+            wx.ID_NEW, "&New Session…\tCtrl+T", "Pick a project from your Projects folder"
+        )
+        other_item = file_menu.Append(
+            wx.ID_ANY, "Open Other &Folder…\tCtrl+Shift+T", "Open a session in any folder you browse to"
+        )
+        set_pf_item = file_menu.Append(
+            wx.ID_ANY, "Set &Projects Folder…", "Choose the folder that contains your projects"
+        )
+        file_menu.AppendSeparator()
         close_item = file_menu.Append(wx.ID_CLOSE, "&Close Session\tCtrl+W", "Close the current session tab")
         file_menu.AppendSeparator()
         quit_item = file_menu.Append(wx.ID_EXIT, "&Quit\tCtrl+Q")
         menubar.Append(file_menu, "&File")
         self.SetMenuBar(menubar)
-        self.Bind(wx.EVT_MENU, lambda _e: self._open_new_session(), new_item)
+        self.Bind(wx.EVT_MENU, lambda _e: self._new_session_from_project(), new_item)
+        self.Bind(wx.EVT_MENU, lambda _e: self._open_other_folder(), other_item)
+        self.Bind(wx.EVT_MENU, lambda _e: self._set_projects_folder(), set_pf_item)
         self.Bind(wx.EVT_MENU, lambda _e: self._close_current_session(), close_item)
         self.Bind(wx.EVT_MENU, lambda _e: self.Close(), quit_item)
 
@@ -652,7 +976,9 @@ class MainFrame(wx.Frame):
 
     # ----- Tab management -----
     def _add_session(self, cwd: str) -> None:
-        panel = SessionPanel(self.notebook, cwd, on_status=self._panel_status_changed)
+        panel = SessionPanel(
+            self.notebook, cwd, on_status=self._panel_status_changed, earcons=self.earcons
+        )
         self.notebook.AddPage(panel, _short_label(cwd), select=True)
         self._refresh_picker()
         # Defer initial focus so VoiceOver picks it up after the page is shown.
@@ -688,18 +1014,85 @@ class MainFrame(wx.Frame):
         if 0 <= idx < self.notebook.GetPageCount():
             self.notebook.SetSelection(idx)
 
-    def _open_new_session(self) -> None:
+    def _open_other_folder(self) -> None:
+        """One-off: open a session in any folder the user browses to."""
         with wx.DirDialog(
             self,
-            "Choose a project directory for the new session",
-            defaultPath=os.path.expanduser("~"),
+            "Choose a folder for the new session",
+            defaultPath=self._projects_folder or os.path.expanduser("~"),
             style=wx.DD_DEFAULT_STYLE,
         ) as dlg:
             if dlg.ShowModal() != wx.ID_OK:
                 return
             cwd = dlg.GetPath()
-            self._add_session(cwd)
-            wx.CallAfter(announce, f"New session: {_short_label(cwd)}")
+        self._add_session(cwd)
+        wx.CallAfter(announce, f"New session: {_short_label(cwd)}")
+
+    def _set_projects_folder(self) -> Optional[str]:
+        """Choose and remember the parent folder that holds the projects."""
+        with wx.DirDialog(
+            self,
+            "Choose your Projects folder (the folder that contains your project directories)",
+            defaultPath=self._projects_folder or os.path.expanduser("~"),
+            style=wx.DD_DEFAULT_STYLE,
+        ) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return None
+            path = dlg.GetPath()
+        self._projects_folder = path
+        cfg = _load_config()
+        cfg["projects_folder"] = path
+        _save_config(cfg)
+        wx.CallAfter(announce, f"Projects folder set to {_short_label(path)}")
+        return path
+
+    def _new_session_from_project(self) -> None:
+        """Pick a project from the remembered Projects folder and open it."""
+        base = self._projects_folder
+        if not base or not os.path.isdir(base):
+            with wx.MessageDialog(
+                self,
+                "First choose your Projects folder — the folder that CONTAINS all your "
+                "project folders (for example your 'development' folder). After that "
+                "you'll pick a project from a list.\n\n"
+                "You can change it later from File menu, Set Projects Folder.",
+                "Set your Projects folder",
+                style=wx.OK | wx.CANCEL | wx.ICON_INFORMATION,
+            ) as info:
+                if info.ShowModal() != wx.ID_OK:
+                    return
+            base = self._set_projects_folder()
+            if not base:
+                return
+        # If the chosen folder holds no projects, the user probably picked a
+        # single project instead of the parent — let them choose again.
+        projects = _list_projects(base)
+        while not projects:
+            with wx.MessageDialog(
+                self,
+                f"No project folders were found inside:\n{base}\n\n"
+                "That usually means you picked a single project instead of the folder "
+                "that contains your projects. Choose a different Projects folder?",
+                "No projects found",
+                style=wx.YES_NO | wx.ICON_WARNING,
+            ) as warn:
+                if warn.ShowModal() != wx.ID_YES:
+                    return
+            base = self._set_projects_folder()
+            if not base:
+                return
+            projects = _list_projects(base)
+        names = [name for name, _ in projects]
+        dlg = wx.SingleChoiceDialog(self, f"Choose a project in {base}", "New Session", names)
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            idx = dlg.GetSelection()
+        finally:
+            dlg.Destroy()
+        if 0 <= idx < len(projects):
+            self._add_session(projects[idx][1])
+            wx.CallAfter(announce, f"New session: {names[idx]}")
 
     def _close_current_session(self) -> None:
         if self.notebook.GetPageCount() <= 1:
@@ -754,10 +1147,34 @@ class MainFrame(wx.Frame):
         event.Skip()
 
 
+def _bring_to_front() -> None:
+    """Force the window to the foreground on macOS.
+
+    When launched from a plain `python` invocation (rather than a .app bundle),
+    macOS may treat the process as a background accessory and never activate its
+    window. Claiming the regular activation policy and activating brings it to
+    the front. No-op when AppKit isn't available.
+    """
+    if not _MAC_ANNOUNCE:
+        return
+    try:
+        from AppKit import (  # type: ignore
+            NSApplication,
+            NSApplicationActivationPolicyRegular,
+        )
+        nsapp = NSApplication.sharedApplication()
+        nsapp.setActivationPolicy_(NSApplicationActivationPolicyRegular)
+        nsapp.activateIgnoringOtherApps_(True)
+    except Exception:
+        pass
+
+
 def main() -> int:
     app = wx.App(False)
     frame = MainFrame(initial_cwd=os.getcwd())
     frame.Show()
+    frame.Raise()
+    _bring_to_front()
     app.MainLoop()
     return 0
 

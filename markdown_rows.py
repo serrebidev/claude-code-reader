@@ -1,0 +1,315 @@
+"""Keystone parser: turn an assistant Markdown response into navigable rows.
+
+Each assistant turn arrives as Markdown text. We run it through
+``markdown-it-py`` to get a token stream, then flatten that into an ordered
+list of :class:`Row` objects — one header row per response, one prose row per
+paragraph / heading / list / quote block, and one *code* row per fenced code
+block.
+
+Built for a screen-reader user, so prose is delivered as clean **plain text**:
+emojis and decorative symbols are stripped, and Markdown syntax (``**bold**``,
+``## headings``, ``` `code` ```, ``[link](url)``) is reduced to the words a
+person actually wants to hear. Code rows keep pristine code so it can be copied
+exactly.
+
+This module is deliberately GUI-agnostic and has no wx dependency, so it can be
+unit-tested in isolation (see ``tests/test_markdown_rows.py``).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import List, Optional
+
+from markdown_it import MarkdownIt
+
+# A response is segmented with CommonMark rules. We don't enable extensions
+# (tables, etc.) because Claude's output is plain CommonMark and we want the
+# fence handling to stay predictable.
+_MD = MarkdownIt("commonmark")
+
+# Container blocks we recurse INTO only when they hold a fenced code block, so
+# that nested code still becomes its own pristine code row. Without a nested
+# fence, the whole container is emitted as a single prose row.
+_CONTAINER_OPENS = {
+    "bullet_list_open",
+    "ordered_list_open",
+    "blockquote_open",
+    "list_item_open",
+}
+
+_CODE_TYPES = {"fence", "code_block"}
+
+# Codepoint ranges treated as "noise" for a screen reader: emoji, pictographs,
+# dingbats, misc symbols, and the joiners / variation selectors that glue them
+# together. Deliberately conservative — it avoids the Letterlike block (so ™ ®
+# survive) and the Technical block (so ⌘ survives).
+_NOISE_RANGES = (
+    (0x200D, 0x200D),    # zero-width joiner
+    (0x20D0, 0x20FF),    # combining marks incl. enclosing keycap
+    (0x2600, 0x27BF),    # miscellaneous symbols + dingbats (⚠ ✅ ✨ ❌ ➡)
+    (0x2B00, 0x2BFF),    # misc symbols & arrows (⭐ ⬆)
+    (0xFE00, 0xFE0F),    # variation selectors (emoji presentation)
+    (0x1F000, 0x1FAFF),  # emoji / pictograph blocks
+)
+
+# Friendly display names for the common languages Claude emits. Anything not
+# listed falls back to a capitalised form of the info string.
+_LANG_NAMES = {
+    "py": "Python",
+    "python": "Python",
+    "js": "JavaScript",
+    "javascript": "JavaScript",
+    "ts": "TypeScript",
+    "typescript": "TypeScript",
+    "sh": "Shell",
+    "bash": "Bash",
+    "zsh": "Zsh",
+    "json": "JSON",
+    "yaml": "YAML",
+    "yml": "YAML",
+    "html": "HTML",
+    "css": "CSS",
+    "sql": "SQL",
+    "c": "C",
+    "cpp": "C++",
+    "cs": "C#",
+    "go": "Go",
+    "rs": "Rust",
+    "rust": "Rust",
+    "java": "Java",
+    "rb": "Ruby",
+    "ruby": "Ruby",
+    "php": "PHP",
+    "swift": "Swift",
+    "kt": "Kotlin",
+    "md": "Markdown",
+    "markdown": "Markdown",
+    "xml": "XML",
+    "toml": "TOML",
+    "diff": "Diff",
+    "text": "Plain text",
+    "txt": "Plain text",
+}
+
+
+@dataclass
+class Row:
+    """One navigable row in the conversation list.
+
+    ``label`` is what the screen reader announces on focus. ``payload`` is the
+    exact text copied by the quick-copy action — pristine code for code rows,
+    clean plain text for prose rows, the whole response for the header row.
+    """
+
+    kind: str  # "header" | "prose" | "heading" | "list" | "quote" | "code"
+    label: str
+    payload: str
+    response_number: int
+    language: Optional[str] = None  # display name, code rows only
+
+
+def _is_noise(cp: int) -> bool:
+    return any(lo <= cp <= hi for lo, hi in _NOISE_RANGES)
+
+
+def _strip_noise(text: str) -> str:
+    """Remove emoji / decorative symbols. Does not touch whitespace, so it is
+    safe to run over the whole response including code."""
+    if not text:
+        return text
+    if not any(_is_noise(ord(ch)) for ch in text):
+        return text
+    return "".join(ch for ch in text if not _is_noise(ord(ch)))
+
+
+def _flatten(text: str) -> str:
+    """Collapse whitespace/newlines so a block reads as one logical line.
+
+    Row labels carry the *full* text (no truncation) — the screen reader reads
+    the label, so cutting it off would cut off the spoken paragraph mid-word.
+    """
+    return " ".join(text.split())
+
+
+def _tidy_prose(text: str) -> str:
+    """Collapse the double spaces left where an emoji was removed, preserving
+    line breaks and leading indentation."""
+    lines = []
+    for line in text.split("\n"):
+        lead_len = len(line) - len(line.lstrip(" "))
+        lead, rest = line[:lead_len], line[lead_len:]
+        lines.append(lead + re.sub(r"[ \t]{2,}", " ", rest).rstrip())
+    return "\n".join(lines).strip()
+
+
+def _inline_plain_text(inline_tok) -> str:
+    """Plain text of an inline token: words only, no Markdown markup.
+
+    Markdown-it represents emphasis/links/etc. as a *flat* list of
+    ``*_open`` / ``*_close`` children with the visible text as ``text`` tokens
+    in between, so concatenating the text (and inline code) children yields the
+    readable string with the syntax markers dropped.
+    """
+    parts: List[str] = []
+    for child in inline_tok.children or []:
+        if child.type in ("text", "code_inline"):
+            parts.append(child.content)
+        elif child.type in ("softbreak", "hardbreak"):
+            parts.append(" ")
+        elif child.type == "image":
+            if child.content:
+                parts.append(child.content)  # alt text
+    return "".join(parts)
+
+
+def _block_plain_text(inner: list) -> str:
+    """Readable plain text for a block, joining its inline runs by line."""
+    runs = [_inline_plain_text(t) for t in inner if t.type == "inline"]
+    return "\n".join(run for run in runs if run)
+
+
+def _lang_display(info: str) -> str:
+    """First token of a fence info string mapped to a friendly name."""
+    token = (info or "").strip().split()[0] if (info or "").strip() else ""
+    if not token:
+        return ""
+    return _LANG_NAMES.get(token.lower(), token[:1].upper() + token[1:])
+
+
+def _line_count(code: str) -> int:
+    if not code:
+        return 0
+    return code.count("\n") + 1
+
+
+def _match_close(tokens: list, open_idx: int) -> int:
+    """Index of the ``*_close`` token matching the open token at ``open_idx``.
+
+    Uses the token ``nesting`` field (+1 open, -1 close, 0 self-closing) so it
+    works regardless of how blocks of the same type are nested.
+    """
+    depth = 0
+    for k in range(open_idx, len(tokens)):
+        depth += tokens[k].nesting
+        if depth == 0:
+            return k
+    return len(tokens) - 1
+
+
+def _contains_code(tokens: list) -> bool:
+    return any(t.type in _CODE_TYPES for t in tokens)
+
+
+def _prose_label(kind: str, text: str) -> str:
+    flat = _flatten(text)
+    # Headings read as plain text (no "Heading:" prefix). Lists and quotes keep
+    # a short cue so their structure is still obvious when navigating by ear.
+    if kind == "list":
+        return f"List: {flat}"
+    if kind == "quote":
+        return f"Quote: {flat}"
+    return flat
+
+
+def _kind_for(open_type: str) -> str:
+    if open_type == "heading_open":
+        return "heading"
+    if open_type in ("bullet_list_open", "ordered_list_open"):
+        return "list"
+    if open_type == "blockquote_open":
+        return "quote"
+    return "prose"
+
+
+def _code_row(tok, response_number: int) -> Row:
+    code = tok.content.rstrip("\n")
+    lang = _lang_display(tok.info)
+    n = _line_count(code)
+    lines_word = "line" if n == 1 else "lines"
+    if lang:
+        label = f"Code, {lang}, {n} {lines_word}"
+    else:
+        label = f"Code, {n} {lines_word}"
+    return Row(
+        kind="code",
+        label=label,
+        payload=code,
+        response_number=response_number,
+        language=lang or None,
+    )
+
+
+def _emit(tokens: list, rows: List[Row], response_number: int) -> None:
+    """Walk a token sequence, appending prose and code rows in document order."""
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok.type in _CODE_TYPES:
+            rows.append(_code_row(tok, response_number))
+            i += 1
+            continue
+        if tok.nesting == 1:
+            close_idx = _match_close(tokens, i)
+            inner = tokens[i + 1 : close_idx]
+            # Recurse into a container only to rescue a nested code fence;
+            # otherwise the whole container is one prose row.
+            if tok.type in _CONTAINER_OPENS and _contains_code(inner):
+                _emit(inner, rows, response_number)
+            else:
+                payload = _tidy_prose(_block_plain_text(inner))
+                if payload:
+                    kind = _kind_for(tok.type)
+                    rows.append(
+                        Row(
+                            kind=kind,
+                            label=_prose_label(kind, payload),
+                            payload=payload,
+                            response_number=response_number,
+                        )
+                    )
+            i = close_idx + 1
+            continue
+        i += 1
+
+
+def parse_response(text: str, response_number: int) -> List[Row]:
+    """Segment one assistant response into an ordered list of rows.
+
+    The first row is always the header (``"Response N"``), whose payload is the
+    full response text (emoji-stripped) so quick-copy on the header yields the
+    whole response.
+    """
+    full = _strip_noise((text or "").strip())
+    header = Row(
+        kind="header",
+        label=f"Response {response_number}",
+        payload=full,
+        response_number=response_number,
+    )
+    rows: List[Row] = [header]
+    if not full:
+        return rows
+    tokens = _MD.parse(full)
+    _emit(tokens, rows, response_number)
+    return rows
+
+
+def reassemble(rows: List[Row], response_number: int) -> str:
+    """Full text of a response, for the 'copy whole response' action.
+
+    Uses the header payload (the pristine original, emoji-stripped) when
+    present, else joins the segment payloads with blank lines.
+    """
+    for row in rows:
+        if row.response_number == response_number and row.kind == "header":
+            if row.payload:
+                return row.payload
+    segments = [
+        r.payload
+        for r in rows
+        if r.response_number == response_number and r.kind != "header"
+    ]
+    return "\n\n".join(segments)
