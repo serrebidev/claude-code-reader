@@ -210,6 +210,16 @@ PERMISSION_MODES = [
 ]
 # The quick-cycle chord steps through the everyday subset; the rest stay
 # reachable via the dropdown.
+# File extension to suggest when saving a code row, keyed by its display name.
+_LANG_EXT = {
+    "Python": ".py", "JavaScript": ".js", "TypeScript": ".ts", "Shell": ".sh",
+    "Bash": ".sh", "Zsh": ".sh", "JSON": ".json", "YAML": ".yaml", "HTML": ".html",
+    "CSS": ".css", "SQL": ".sql", "C": ".c", "C++": ".cpp", "C#": ".cs", "Go": ".go",
+    "Rust": ".rs", "Java": ".java", "Ruby": ".rb", "PHP": ".php", "Swift": ".swift",
+    "Kotlin": ".kt", "Markdown": ".md", "XML": ".xml", "TOML": ".toml",
+    "Diff": ".diff", "Plain text": ".txt",
+}
+
 _CYCLE_VALUES = ["default", "acceptEdits", "plan"]
 _MODE_LABELS = [label for _v, label, _d in PERMISSION_MODES]
 _MODE_VALUES = [value for value, _l, _d in PERMISSION_MODES]
@@ -628,11 +638,13 @@ class SessionPanel(wx.Panel):
         cwd: str,
         on_status: Callable[["SessionPanel", str], None],
         earcons: "Earcons",
+        on_side_chat: Callable[[str, str], None],
     ):
         super().__init__(parent)
         self.cwd = cwd
         self._on_status = on_status
         self._earcons = earcons
+        self._on_side_chat = on_side_chat
         self.last_status = "Ready"
 
         self._turns: List[Turn] = []
@@ -653,6 +665,7 @@ class SessionPanel(wx.Panel):
         self.responses.SetName("Responses")
         self.responses.Bind(wx.EVT_LISTBOX_DCLICK, self._on_list_activate)
         self.responses.Bind(wx.EVT_KEY_DOWN, self._on_list_key)
+        self.responses.Bind(wx.EVT_CONTEXT_MENU, lambda _e: self._show_row_menu())
 
         prompt_label = wx.StaticText(self, label="Prompt:")
         self.prompt = wx.TextCtrl(self, style=wx.TE_MULTILINE | wx.TE_PROCESS_ENTER)
@@ -839,7 +852,20 @@ class SessionPanel(wx.Panel):
         event.Skip()
 
     # ----- Send flow -----
+    def send_now(self) -> None:
+        """Public entry point so the frame can fire a seeded side-chat prompt."""
+        self._on_send()
+
     def _on_send(self) -> None:
+        # "/btw [message]" opens a new side-chat tab in the same directory
+        # instead of sending to this conversation.
+        raw = self.prompt.GetValue().strip()
+        low = raw.lower()
+        if low == "/btw" or low.startswith("/btw "):
+            self.prompt.SetValue("")
+            self._on_side_chat(self.cwd, raw[4:].strip())
+            return
+
         if self._worker is not None and self._worker.is_alive():
             self._set_status("Error: A request is already in progress")
             return
@@ -955,6 +981,10 @@ class SessionPanel(wx.Panel):
                 self._open_row(sel)
             return
 
+        if key == wx.WXK_WINDOWS_MENU:
+            self._show_row_menu()
+            return
+
         if key == wx.WXK_DOWN:
             # Down off the newest (last) row returns to the prompt box.
             if sel != wx.NOT_FOUND and sel == self.responses.GetCount() - 1:
@@ -1022,6 +1052,60 @@ class SessionPanel(wx.Panel):
             return f"Copied response {row.response_number}"
         names = {"heading": "heading", "list": "list", "quote": "quote"}
         return f"Copied {names.get(row.kind, 'paragraph')}"
+
+    # ----- Per-row actions menu -----
+    def _show_row_menu(self) -> None:
+        """Arrowable actions for the focused row (Menu key / context gesture)."""
+        sel = self.responses.GetSelection()
+        if not (0 <= sel < len(self._displayed)):
+            return
+        row = self._displayed[sel]
+        menu = wx.Menu()
+        if row.kind == "code":
+            item = menu.Append(wx.ID_ANY, "Save code to file…")
+            self.Bind(wx.EVT_MENU, lambda _e, r=row: self._action_save_code(r), item)
+        insert_item = menu.Append(wx.ID_ANY, "Insert into prompt")
+        self.Bind(wx.EVT_MENU, lambda _e, r=row: self._action_insert(r), insert_item)
+        copy_item = menu.Append(wx.ID_ANY, "Copy whole response")
+        self.Bind(wx.EVT_MENU, lambda _e, r=row: self._action_copy_response(r), copy_item)
+        self.responses.PopupMenu(menu)
+        menu.Destroy()
+
+    def _action_save_code(self, row: Row) -> None:
+        ext = _LANG_EXT.get(row.language or "", ".txt")
+        with wx.FileDialog(
+            self,
+            "Save code to file",
+            defaultDir=self.cwd,
+            defaultFile="snippet" + ext,
+            wildcard="All files (*.*)|*.*",
+            style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
+        ) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            path = dlg.GetPath()
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(row.payload)
+        except OSError as exc:
+            self._set_status(f"Error saving file: {exc}")
+            return
+        self._announce(f"Saved code to {os.path.basename(path)}")
+
+    def _action_insert(self, row: Row) -> None:
+        current = self.prompt.GetValue()
+        sep = "\n" if current and not current.endswith("\n") else ""
+        self.prompt.SetValue(current + sep + row.payload)
+        self.prompt.SetInsertionPointEnd()
+        self.prompt.SetFocus()
+        self._announce("Inserted into prompt")
+
+    def _action_copy_response(self, row: Row) -> None:
+        text = reassemble(self._rows, row.response_number)
+        if not _copy_to_clipboard(text):
+            self._set_status("Error: Could not access clipboard")
+            return
+        self._announce(f"Copied whole response {row.response_number}")
 
     # ----- Cleanup hook -----
     def cancel_worker(self) -> None:
@@ -1133,14 +1217,29 @@ class MainFrame(wx.Frame):
         self.Bind(wx.EVT_CLOSE, self._on_close)
 
     # ----- Tab management -----
-    def _add_session(self, cwd: str) -> None:
+    def _add_session(self, cwd: str, initial_prompt: str = "") -> "SessionPanel":
         panel = SessionPanel(
-            self.notebook, cwd, on_status=self._panel_status_changed, earcons=self.earcons
+            self.notebook,
+            cwd,
+            on_status=self._panel_status_changed,
+            earcons=self.earcons,
+            on_side_chat=self._open_side_chat,
         )
         self.notebook.AddPage(panel, _short_label(cwd), select=True)
         self._refresh_picker()
-        # Defer initial focus so VoiceOver picks it up after the page is shown.
-        wx.CallAfter(panel.focus_prompt)
+        if initial_prompt:
+            panel.prompt.SetValue(initial_prompt)
+            # Defer so the page is shown before the request fires.
+            wx.CallAfter(panel.send_now)
+        else:
+            # Defer initial focus so VoiceOver picks it up after the page is shown.
+            wx.CallAfter(panel.focus_prompt)
+        return panel
+
+    def _open_side_chat(self, cwd: str, message: str) -> None:
+        """Open a /btw side chat as a new tab in the same directory."""
+        self._add_session(cwd, initial_prompt=message)
+        wx.CallAfter(announce, f"Side chat opened in {_short_label(cwd)}")
 
     def _refresh_picker(self) -> None:
         labels: list[str] = []
