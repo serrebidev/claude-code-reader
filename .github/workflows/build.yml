@@ -34,6 +34,7 @@ jobs:
             --noconfirm \
             --name "Claude Code Reader" \
             --osx-bundle-identifier "com.claudereader.app" \
+            --add-data "EarCons:EarCons" \
             claude_reader.py
 
       - name: Package as .dmg
@@ -75,7 +76,7 @@ jobs:
 
       - name: Build .exe
         run: |
-          pyinstaller --onefile --windowed --noconfirm --name "Claude Code Reader" claude_reader.py
+          pyinstaller --onefile --windowed --noconfirm --name "Claude Code Reader" --add-data "EarCons;EarCons" claude_reader.py
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
