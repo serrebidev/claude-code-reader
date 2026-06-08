@@ -25,6 +25,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -165,6 +166,54 @@ AUTH_ERROR_MARKERS = (
     "oauth token",
 )
 AUTH_HINT = "Not signed in — run `claude /login` in a terminal, then try again."
+
+# Permission modes accepted by `claude --permission-mode`. Each entry is
+# (cli_value, display_label, spoken_description). The descriptions are read
+# aloud verbatim on every mode change — never change mode silently.
+PERMISSION_MODES = [
+    (
+        "default",
+        "Default",
+        "Default mode. Claude asks before editing files and running shell "
+        "commands. Reading files is always allowed.",
+    ),
+    (
+        "acceptEdits",
+        "Accept edits",
+        "Accept edits mode. Claude edits files and runs safe filesystem "
+        "commands without asking, but still asks before other shell commands.",
+    ),
+    (
+        "plan",
+        "Plan",
+        "Plan mode. Claude reads and explores to write a plan, but does not "
+        "edit your code until you approve.",
+    ),
+    (
+        "auto",
+        "Auto",
+        "Auto mode. Claude executes actions without prompts, using a safety "
+        "classifier that blocks dangerous commands.",
+    ),
+    (
+        "dontAsk",
+        "Don't ask",
+        "Don't ask mode. Claude only runs commands you pre-approved in "
+        "settings, and auto-denies everything else without asking.",
+    ),
+    (
+        "bypassPermissions",
+        "Bypass permissions",
+        "Bypass permissions mode. Claude runs every command without permission "
+        "checks. Use only in an isolated environment.",
+    ),
+]
+# The quick-cycle chord steps through the everyday subset; the rest stay
+# reachable via the dropdown.
+_CYCLE_VALUES = ["default", "acceptEdits", "plan"]
+_MODE_LABELS = [label for _v, label, _d in PERMISSION_MODES]
+_MODE_VALUES = [value for value, _l, _d in PERMISSION_MODES]
+_MODE_DESCRIPTIONS = {value: desc for value, _l, desc in PERMISSION_MODES}
 
 
 def _looks_like_auth_error(text: str) -> bool:
@@ -379,6 +428,7 @@ class ClaudeWorker(threading.Thread):
         prompt: str,
         session_id: Optional[str],
         cwd: str,
+        permission_mode: str,
         on_session: Callable[[str], None],
         on_started: Callable[[], None],
         on_complete: Callable[[str], None],
@@ -389,6 +439,7 @@ class ClaudeWorker(threading.Thread):
         self._prompt = prompt
         self._session_id = session_id
         self._cwd = cwd
+        self._permission_mode = permission_mode
         self._on_session = on_session
         self._on_started = on_started
         self._on_complete = on_complete
@@ -419,6 +470,8 @@ class ClaudeWorker(threading.Thread):
             return
 
         cmd = [binary, "-p", self._prompt, "--output-format", "stream-json", "--verbose"]
+        if self._permission_mode:
+            cmd.extend(["--permission-mode", self._permission_mode])
         if self._session_id:
             cmd.extend(["--resume", self._session_id])
 
@@ -585,38 +638,21 @@ class SessionPanel(wx.Panel):
         self._turns: List[Turn] = []
         self._rows: List[Row] = []  # every row across every response, in order
         self._displayed: List[Row] = []  # rows currently shown (after search)
+        self._search_term = ""
         self._response_count = 0
         self._session_id: Optional[str] = None
         self._worker: Optional[ClaudeWorker] = None
+        self.mode = "default"
+        self._attachments: List[str] = []
 
         cwd_label = wx.StaticText(self, label=f"Working directory: {cwd}")
         cwd_label.SetName("Working directory")
-
-        search_label = wx.StaticText(self, label="Search responses:")
-        self.search = wx.TextCtrl(self, style=wx.TE_PROCESS_ENTER)
-        self.search.SetName("Search responses")
-        self.search.SetHint("Search responses (Enter to apply)")
-        self.search.Bind(wx.EVT_TEXT_ENTER, lambda _e: self._apply_filter())
 
         responses_label = wx.StaticText(self, label="Responses:")
         self.responses = wx.ListBox(self, style=wx.LB_SINGLE | wx.LB_NEEDED_SB)
         self.responses.SetName("Responses")
         self.responses.Bind(wx.EVT_LISTBOX_DCLICK, self._on_list_activate)
-        self.responses.Bind(wx.EVT_LISTBOX, self._on_list_select)
         self.responses.Bind(wx.EVT_KEY_DOWN, self._on_list_key)
-
-        # Read-only, word-wrapped mirror of the focused row's full text. The
-        # list label is read in full by the screen reader; this pane shows the
-        # same text wrapped for sighted / low-vision viewing (and the full code
-        # of a code row, which the list summarises as "Code, …, N lines").
-        detail_label = wx.StaticText(self, label="Selected row:")
-        self.detail = wx.TextCtrl(
-            self,
-            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_BESTWRAP,
-        )
-        self.detail.SetName("Selected row text")
-        detail_char_h = self.detail.GetCharHeight()
-        self.detail.SetMinSize((-1, detail_char_h * 5 + 8))
 
         prompt_label = wx.StaticText(self, label="Prompt:")
         self.prompt = wx.TextCtrl(self, style=wx.TE_MULTILINE | wx.TE_PROCESS_ENTER)
@@ -627,30 +663,40 @@ class SessionPanel(wx.Panel):
         char_h = self.prompt.GetCharHeight()
         self.prompt.SetMinSize((-1, char_h * 5 + 8))
 
+        # Bottom row: Send, Attach, then the Permission mode picker — one line.
         self.send_btn = wx.Button(self, label="Send")
         self.send_btn.SetName("Send")
         self.send_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_send())
         self.send_btn.Bind(wx.EVT_KEY_DOWN, self._on_send_key)
 
+        self.attach_btn = wx.Button(self, label="Attach")
+        self.attach_btn.SetName("Attach files")
+        self.attach_btn.Bind(wx.EVT_BUTTON, lambda _e: self.attach_files())
+
+        mode_label = wx.StaticText(self, label="Permission mode:")
+        self.mode_picker = wx.Choice(self, choices=_MODE_LABELS)
+        self.mode_picker.SetName("Permission mode")
+        self.mode_picker.SetSelection(_MODE_VALUES.index(self.mode))
+        self.mode_picker.Bind(wx.EVT_CHOICE, self._on_mode_choice)
+
+        bottom_row = wx.BoxSizer(wx.HORIZONTAL)
+        bottom_row.Add(self.send_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 12)
+        bottom_row.Add(self.attach_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
+        bottom_row.Add(mode_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        bottom_row.Add(self.mode_picker, 0, wx.ALIGN_CENTER_VERTICAL)
+
         sizer = wx.BoxSizer(wx.VERTICAL)
         sizer.Add(cwd_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-        sizer.Add(search_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-        sizer.Add(self.search, 0, wx.EXPAND | wx.ALL, 6)
         sizer.Add(responses_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
         sizer.Add(self.responses, 1, wx.EXPAND | wx.ALL, 6)
-        sizer.Add(detail_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-        sizer.Add(self.detail, 0, wx.EXPAND | wx.ALL, 6)
         sizer.Add(prompt_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
         sizer.Add(self.prompt, 0, wx.EXPAND | wx.ALL, 6)
-        sizer.Add(self.send_btn, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+        sizer.Add(bottom_row, 0, wx.ALL, 6)
         self.SetSizer(sizer)
 
     # ----- Focus helpers -----
     def focus_prompt(self) -> None:
         self.prompt.SetFocus()
-
-    def focus_search(self) -> None:
-        self.search.SetFocus()
 
     def _focus_row(self, index: int) -> None:
         count = self.responses.GetCount()
@@ -658,16 +704,95 @@ class SessionPanel(wx.Panel):
             return
         index = max(0, min(index, count - 1))
         self.responses.SetSelection(index)
-        self._update_detail(index)
         self.responses.SetFocus()
 
-    def _update_detail(self, sel: int) -> None:
-        """Mirror the focused row's full text into the wrapped detail pane."""
-        if 0 <= sel < len(self._displayed):
-            self.detail.ChangeValue(self._displayed[sel].payload)
-            self.detail.SetInsertionPoint(0)
+    # ----- Permission mode -----
+    def _set_mode(self, value: str, speak: bool = True) -> None:
+        if value not in _MODE_VALUES:
+            return
+        self.mode = value
+        self.mode_picker.SetSelection(_MODE_VALUES.index(value))
+        if speak:
+            self._announce(_MODE_DESCRIPTIONS[value])
+
+    def _on_mode_choice(self, event: wx.CommandEvent) -> None:
+        self._set_mode(_MODE_VALUES[self.mode_picker.GetSelection()])
+
+    def cycle_mode(self) -> None:
+        """Quick-cycle the everyday subset (default → accept edits → plan)."""
+        if self.mode in _CYCLE_VALUES:
+            nxt = _CYCLE_VALUES[(_CYCLE_VALUES.index(self.mode) + 1) % len(_CYCLE_VALUES)]
         else:
-            self.detail.ChangeValue("")
+            nxt = _CYCLE_VALUES[0]
+        self._set_mode(nxt)
+
+    # ----- Attachments -----
+    def attach_files(self) -> None:
+        """Pick files to attach (Attach button / Cmd-Ctrl+Shift+A)."""
+        with wx.FileDialog(
+            self,
+            "Attach files",
+            defaultDir=self.cwd,
+            style=wx.FD_OPEN | wx.FD_MULTIPLE | wx.FD_FILE_MUST_EXIST,
+        ) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            self._add_attachments(dlg.GetPaths())
+
+    def _add_attachments(self, paths) -> None:
+        added = 0
+        for path in paths:
+            ap = os.path.abspath(path)
+            if ap not in self._attachments:
+                self._attachments.append(ap)
+                added += 1
+        if not added:
+            return
+        names = ", ".join(os.path.basename(p) for p in self._attachments)
+        count = len(self._attachments)
+        self._announce(f"Attached {count} file{'' if count == 1 else 's'}: {names}. Send to upload.")
+
+    def _try_paste_attachment(self) -> bool:
+        """If the clipboard holds files or an image, attach them and report True.
+
+        Files copied in Finder/Explorer arrive as filenames; a screenshot (or any
+        copied image) arrives as a bitmap, which we save to a temp PNG and attach.
+        Plain text returns False so the normal paste proceeds.
+        """
+        if not wx.TheClipboard.Open():
+            return False
+        try:
+            if wx.TheClipboard.IsSupported(wx.DataFormat(wx.DF_FILENAME)):
+                file_data = wx.FileDataObject()
+                if wx.TheClipboard.GetData(file_data):
+                    files = [f for f in file_data.GetFilenames() if os.path.isfile(f)]
+                    if files:
+                        self._add_attachments(files)
+                        return True
+            if wx.TheClipboard.IsSupported(wx.DataFormat(wx.DF_BITMAP)):
+                bmp_data = wx.BitmapDataObject()
+                if wx.TheClipboard.GetData(bmp_data):
+                    bmp = bmp_data.GetBitmap()
+                    if bmp.IsOk():
+                        path = self._save_clipboard_image(bmp)
+                        if path:
+                            self._add_attachments([path])
+                            return True
+        finally:
+            wx.TheClipboard.Close()
+        return False
+
+    @staticmethod
+    def _save_clipboard_image(bmp: wx.Bitmap) -> Optional[str]:
+        fd, path = tempfile.mkstemp(prefix="claude-reader-paste-", suffix=".png")
+        os.close(fd)
+        if bmp.ConvertToImage().SaveFile(path, wx.BITMAP_TYPE_PNG):
+            return path
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return None
 
     # ----- Status forwarding -----
     def _set_status(self, text: str) -> None:
@@ -700,6 +825,11 @@ class SessionPanel(wx.Panel):
             if on_first_line and self.responses.GetCount() > 0:
                 self._focus_row(self.responses.GetCount() - 1)
                 return
+        if key == ord("V") and (event.CmdDown() or event.ControlDown()) and not event.AltDown():
+            # Paste of a file or image becomes an attachment; plain text pastes
+            # normally.
+            if self._try_paste_attachment():
+                return
         event.Skip()
 
     def _on_send_key(self, event: wx.KeyEvent) -> None:
@@ -715,12 +845,14 @@ class SessionPanel(wx.Panel):
             return
 
         prompt = self.prompt.GetValue().strip()
-        if not prompt:
+        if not prompt and not self._attachments:
             self._set_status("Error: Prompt is empty")
             return
 
+        send_text = self._build_send_text(prompt)
         self._turns.append(Turn(prompt=prompt))
         self.prompt.SetValue("")
+        self._attachments = []
 
         self._set_status("Sending...")
         self.send_btn.Disable()
@@ -730,9 +862,10 @@ class SessionPanel(wx.Panel):
         self._earcons.start_progress()
 
         self._worker = ClaudeWorker(
-            prompt,
+            send_text,
             self._session_id,
             self.cwd,
+            self.mode,
             on_session=lambda sid: wx.CallAfter(self._on_session_started, sid),
             on_started=lambda: wx.CallAfter(self._set_status, "Receiving response..."),
             on_complete=lambda txt: wx.CallAfter(self._on_response_complete, txt),
@@ -740,6 +873,15 @@ class SessionPanel(wx.Panel):
             on_done=lambda: wx.CallAfter(self._on_worker_finished),
         )
         self._worker.start()
+
+    def _build_send_text(self, prompt: str) -> str:
+        """Combine the typed prompt with any attached file paths so Claude
+        Code reads them (it reads files, including images, by path)."""
+        parts = [prompt] if prompt else []
+        if self._attachments:
+            listing = "\n".join(self._attachments)
+            parts.append("Attached files (please read them):\n" + listing)
+        return "\n\n".join(parts)
 
     def _on_session_started(self, session_id: str) -> None:
         if not self._session_id:
@@ -771,9 +913,9 @@ class SessionPanel(wx.Panel):
             self.send_btn.Enable()
         self._worker = None
 
-    # ----- List + filter -----
+    # ----- List + find -----
     def _refresh_list(self) -> None:
-        term = self.search.GetValue().strip().lower()
+        term = self._search_term.lower()
         labels: List[str] = []
         self._displayed = []
         for row in self._rows:
@@ -782,15 +924,27 @@ class SessionPanel(wx.Panel):
             labels.append(row.label)
             self._displayed.append(row)
         self.responses.Set(labels)
-        self._update_detail(self.responses.GetSelection())
-        if term:
-            self._set_status(f"Showing {len(self._displayed)} of {len(self._rows)} rows")
 
-    def _apply_filter(self) -> None:
-        term = self.search.GetValue().strip()
+    def open_find(self) -> None:
+        """Find-in-responses popup (File menu / Cmd-Ctrl+F). Blank clears it."""
+        with wx.TextEntryDialog(
+            self,
+            "Search responses (leave blank to show all):",
+            "Find in Responses",
+            self._search_term,
+        ) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            self._search_term = dlg.GetValue().strip()
         self._refresh_list()
-        if not term:
-            self._set_status("Ready")
+        if self._search_term:
+            self._set_status(
+                f"Showing {len(self._displayed)} of {len(self._rows)} rows for '{self._search_term}'"
+            )
+            if self.responses.GetCount() > 0:
+                self._focus_row(0)
+        else:
+            self._set_status("Search cleared")
 
     def _on_list_key(self, event: wx.KeyEvent) -> None:
         key = event.GetKeyCode()
@@ -823,10 +977,6 @@ class SessionPanel(wx.Panel):
 
     def _on_list_activate(self, event: wx.CommandEvent) -> None:
         self._open_row(event.GetSelection())
-
-    def _on_list_select(self, event: wx.CommandEvent) -> None:
-        event.Skip()
-        self._update_detail(event.GetSelection())
 
     # ----- Row actions -----
     def _open_row(self, sel: int) -> None:
@@ -906,6 +1056,10 @@ class MainFrame(wx.Frame):
             wx.ID_ANY, "Set &Projects Folder…", "Choose the folder that contains your projects"
         )
         file_menu.AppendSeparator()
+        find_item = file_menu.Append(
+            wx.ID_FIND, "&Find in Responses…\tCtrl+F", "Search the responses in this session"
+        )
+        file_menu.AppendSeparator()
         close_item = file_menu.Append(wx.ID_CLOSE, "&Close Session\tCtrl+W", "Close the current session tab")
         file_menu.AppendSeparator()
         quit_item = file_menu.Append(wx.ID_EXIT, "&Quit\tCtrl+Q")
@@ -914,6 +1068,7 @@ class MainFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, lambda _e: self._new_session_from_project(), new_item)
         self.Bind(wx.EVT_MENU, lambda _e: self._open_other_folder(), other_item)
         self.Bind(wx.EVT_MENU, lambda _e: self._set_projects_folder(), set_pf_item)
+        self.Bind(wx.EVT_MENU, lambda _e: self._find_active(), find_item)
         self.Bind(wx.EVT_MENU, lambda _e: self._close_current_session(), close_item)
         self.Bind(wx.EVT_MENU, lambda _e: self.Close(), quit_item)
 
@@ -947,19 +1102,22 @@ class MainFrame(wx.Frame):
         # Cmd+Shift+] and Cmd+Shift+[ move between tabs (Mac-standard).
         # Cmd+1..9 jump directly to tab N.
         id_focus_prompt = wx.NewIdRef()
-        id_focus_search = wx.NewIdRef()
         id_next_tab = wx.NewIdRef()
         id_prev_tab = wx.NewIdRef()
+        id_cycle_mode = wx.NewIdRef()
+        id_attach = wx.NewIdRef()
         self.Bind(wx.EVT_MENU, lambda _e: self._focus_active("prompt"), id=id_focus_prompt)
-        self.Bind(wx.EVT_MENU, lambda _e: self._focus_active("search"), id=id_focus_search)
         self.Bind(wx.EVT_MENU, lambda _e: self._cycle_tab(+1), id=id_next_tab)
         self.Bind(wx.EVT_MENU, lambda _e: self._cycle_tab(-1), id=id_prev_tab)
+        self.Bind(wx.EVT_MENU, lambda _e: self._cycle_mode_active(), id=id_cycle_mode)
+        self.Bind(wx.EVT_MENU, lambda _e: self._attach_active(), id=id_attach)
 
         accel_entries = [
             wx.AcceleratorEntry(wx.ACCEL_CMD, ord("L"), id_focus_prompt),
-            wx.AcceleratorEntry(wx.ACCEL_CMD, ord("F"), id_focus_search),
             wx.AcceleratorEntry(wx.ACCEL_CMD | wx.ACCEL_SHIFT, ord("]"), id_next_tab),
             wx.AcceleratorEntry(wx.ACCEL_CMD | wx.ACCEL_SHIFT, ord("["), id_prev_tab),
+            wx.AcceleratorEntry(wx.ACCEL_CMD | wx.ACCEL_SHIFT, ord("M"), id_cycle_mode),
+            wx.AcceleratorEntry(wx.ACCEL_CMD | wx.ACCEL_SHIFT, ord("A"), id_attach),
         ]
         self._tab_jump_ids: list[wx.WindowIDRef] = []
         for n in range(1, 10):
@@ -1135,8 +1293,21 @@ class MainFrame(wx.Frame):
             return
         if which == "prompt":
             page.focus_prompt()
-        elif which == "search":
-            page.focus_search()
+
+    def _cycle_mode_active(self) -> None:
+        page = self.notebook.GetCurrentPage()
+        if isinstance(page, SessionPanel):
+            page.cycle_mode()
+
+    def _find_active(self) -> None:
+        page = self.notebook.GetCurrentPage()
+        if isinstance(page, SessionPanel):
+            page.open_find()
+
+    def _attach_active(self) -> None:
+        page = self.notebook.GetCurrentPage()
+        if isinstance(page, SessionPanel):
+            page.attach_files()
 
     # ----- Cleanup -----
     def _on_close(self, event: wx.CloseEvent) -> None:
