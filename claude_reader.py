@@ -167,6 +167,23 @@ AUTH_ERROR_MARKERS = (
 )
 AUTH_HINT = "Not signed in — run `claude /login` in a terminal, then try again."
 
+
+def _check_auth_quick(binary: str) -> bool:
+    """Returns True if authenticated (or timed out = probably working), False on auth error."""
+    try:
+        result = subprocess.run(
+            [binary, "-p", "x", "--output-format", "stream-json"],
+            capture_output=True, text=True, timeout=12,
+            stdin=subprocess.DEVNULL,
+        )
+        combined = (result.stdout + result.stderr).lower()
+        return not any(m in combined for m in AUTH_ERROR_MARKERS)
+    except subprocess.TimeoutExpired:
+        return True
+    except OSError:
+        return False
+
+
 # Permission modes accepted by `claude --permission-mode`. Each entry is
 # (cli_value, display_label, spoken_description). The descriptions are read
 # aloud verbatim on every mode change — never change mode silently.
@@ -219,6 +236,28 @@ _LANG_EXT = {
     "Kotlin": ".kt", "Markdown": ".md", "XML": ".xml", "TOML": ".toml",
     "Diff": ".diff", "Plain text": ".txt",
 }
+
+# Slash commands the user can pick from the slash-command picker.
+# Each entry is (command_text, short_description).  Commands marked [native]
+# are handled inside the app; the rest are forwarded to the Claude CLI.
+SLASH_COMMANDS: list[tuple[str, str]] = [
+    ("/btw [message]", "Open a side-chat tab in this directory [native]"),
+    ("/clear", "Clear conversation history and start a fresh session [native]"),
+    ("/exit", "Close this session tab [native]"),
+    ("/compact", "Compact conversation to reduce context length"),
+    ("/compact [instructions]", "Compact with custom summary instructions"),
+    ("/cost", "Show token usage and cost for this session"),
+    ("/init", "Create or update CLAUDE.md in the current directory"),
+    ("/login", "Switch Claude account or re-authenticate"),
+    ("/logout", "Sign out of Claude"),
+    ("/memory", "Open memory files in the editor"),
+    ("/model", "Show or switch the AI model for this session"),
+    ("/model [model-id]", "Switch to a specific model (e.g. claude-opus-4-8)"),
+    ("/pr_comments", "View pull request comments"),
+    ("/release-notes", "Show Claude Code release notes"),
+    ("/review", "Review a file or directory"),
+    ("/status", "Show account and subscription status"),
+]
 
 _CYCLE_VALUES = ["default", "acceptEdits", "plan"]
 _MODE_LABELS = [label for _v, label, _d in PERMISSION_MODES]
@@ -673,6 +712,8 @@ class SessionPanel(wx.Panel):
         self.prompt.SetHint("Type your prompt. Enter to send, Shift+Enter for newline, Up to enter responses.")
         self.prompt.Bind(wx.EVT_KEY_DOWN, self._on_prompt_key)
         self.prompt.Bind(wx.EVT_SET_FOCUS, self._on_prompt_focus)
+        self.prompt.Bind(wx.EVT_TEXT, self._on_prompt_text_changed)
+        self._dictation_timer = None
         char_h = self.prompt.GetCharHeight()
         self.prompt.SetMinSize((-1, char_h * 5 + 8))
 
@@ -686,15 +727,21 @@ class SessionPanel(wx.Panel):
         self.attach_btn.SetName("Attach files")
         self.attach_btn.Bind(wx.EVT_BUTTON, lambda _e: self.attach_files())
 
+        self.slash_btn = wx.Button(self, label="Slash…")
+        self.slash_btn.SetName("Slash command picker")
+        self.slash_btn.Bind(wx.EVT_BUTTON, lambda _e: self._pick_slash_command())
+
         mode_label = wx.StaticText(self, label="Permission mode:")
         self.mode_picker = wx.Choice(self, choices=_MODE_LABELS)
         self.mode_picker.SetName("Permission mode")
         self.mode_picker.SetSelection(_MODE_VALUES.index(self.mode))
         self.mode_picker.Bind(wx.EVT_CHOICE, self._on_mode_choice)
+        self.mode_picker.Bind(wx.EVT_SET_FOCUS, self._on_mode_picker_focus)
 
         bottom_row = wx.BoxSizer(wx.HORIZONTAL)
         bottom_row.Add(self.send_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 12)
-        bottom_row.Add(self.attach_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
+        bottom_row.Add(self.attach_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        bottom_row.Add(self.slash_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
         bottom_row.Add(mode_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         bottom_row.Add(self.mode_picker, 0, wx.ALIGN_CENTER_VERTICAL)
 
@@ -731,6 +778,11 @@ class SessionPanel(wx.Panel):
     def _on_mode_choice(self, event: wx.CommandEvent) -> None:
         self._set_mode(_MODE_VALUES[self.mode_picker.GetSelection()])
 
+    def _on_mode_picker_focus(self, event: wx.FocusEvent) -> None:
+        event.Skip()
+        label = _MODE_LABELS[_MODE_VALUES.index(self.mode)]
+        wx.CallAfter(announce, f"Permission mode: {label}")
+
     def cycle_mode(self) -> None:
         """Quick-cycle the everyday subset (default → accept edits → plan)."""
         if self.mode in _CYCLE_VALUES:
@@ -751,6 +803,32 @@ class SessionPanel(wx.Panel):
             if dlg.ShowModal() != wx.ID_OK:
                 return
             self._add_attachments(dlg.GetPaths())
+
+    def _pick_slash_command(self) -> None:
+        """Slash-command picker: choose a command to insert into the prompt."""
+        labels = [f"{cmd}  —  {desc}" for cmd, desc in SLASH_COMMANDS]
+        dlg = wx.SingleChoiceDialog(
+            self,
+            "Choose a slash command. It will be placed in the prompt ready to send.",
+            "Slash Commands",
+            labels,
+        )
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            idx = dlg.GetSelection()
+        finally:
+            dlg.Destroy()
+        if not (0 <= idx < len(SLASH_COMMANDS)):
+            return
+        cmd_text = SLASH_COMMANDS[idx][0]
+        # Strip the placeholder hint (e.g. "[message]", "[model-id]") so the
+        # inserted text is the raw command; user can append arguments if needed.
+        cmd_text = cmd_text.split(" [")[0]
+        self.prompt.SetValue(cmd_text)
+        self.prompt.SetInsertionPointEnd()
+        self.prompt.SetFocus()
+        self._announce(f"Slash command: {cmd_text}. Edit if needed, then press Enter to send.")
 
     def _add_attachments(self, paths) -> None:
         added = 0
@@ -822,6 +900,18 @@ class SessionPanel(wx.Panel):
         event.Skip()
         wx.CallAfter(announce, "Prompt, edit text")
 
+    def _on_prompt_text_changed(self, event: wx.CommandEvent) -> None:
+        event.Skip()
+        if self._dictation_timer is not None:
+            self._dictation_timer.Stop()
+        self._dictation_timer = wx.CallLater(1500, self._read_prompt_text)
+
+    def _read_prompt_text(self) -> None:
+        self._dictation_timer = None
+        text = self.prompt.GetValue().strip()
+        if text:
+            announce(text)
+
     def _on_prompt_key(self, event: wx.KeyEvent) -> None:
         key = event.GetKeyCode()
         if key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
@@ -864,6 +954,22 @@ class SessionPanel(wx.Panel):
         if low == "/btw" or low.startswith("/btw "):
             self.prompt.SetValue("")
             self._on_side_chat(self.cwd, raw[4:].strip())
+            return
+        if low == "/clear":
+            self.prompt.SetValue("")
+            self._session_id = None
+            self._turns = []
+            self._rows = []
+            self._displayed = []
+            self._response_count = 0
+            self._refresh_list()
+            self._announce("Conversation cleared")
+            return
+        if low == "/exit":
+            self.prompt.SetValue("")
+            frame = wx.GetTopLevelParent(self)
+            if hasattr(frame, "_close_current_session"):
+                wx.CallAfter(frame._close_current_session)
             return
 
         if self._worker is not None and self._worker.is_alive():
@@ -986,11 +1092,20 @@ class SessionPanel(wx.Panel):
             return
 
         if key == wx.WXK_DOWN:
+            if event.CmdDown():
+                if sel != wx.NOT_FOUND:
+                    self._jump_to_next_response(sel)
+                return
             # Down off the newest (last) row returns to the prompt box.
             if sel != wx.NOT_FOUND and sel == self.responses.GetCount() - 1:
                 self.prompt.SetFocus()
                 return
             event.Skip()
+            return
+
+        if key == wx.WXK_UP and event.CmdDown():
+            if sel != wx.NOT_FOUND:
+                self._jump_to_prev_response(sel)
             return
 
         # Plain 'c' copies the row; Shift+C copies the whole response. Modifier
@@ -1107,11 +1222,334 @@ class SessionPanel(wx.Panel):
             return
         self._announce(f"Copied whole response {row.response_number}")
 
+    # ----- Response navigation -----
+    def jump_to_latest_response(self) -> None:
+        """Cycle through response headers on each Cmd+R press.
+
+        First press goes to the latest response. Subsequent presses cycle
+        backwards through older responses, wrapping from the first back to
+        the latest. This lets the user step through every response with the
+        same key without touching arrow keys.
+        """
+        headers = [i for i, r in enumerate(self._displayed) if r.kind == "header"]
+        if not headers:
+            return
+        cur = self.responses.GetSelection()
+        # Find which header slot we're currently on (if any)
+        if cur in headers:
+            pos = headers.index(cur)
+            # Step backwards; wrap from first header back to last (latest)
+            nxt = headers[(pos - 1) % len(headers)]
+        else:
+            # Not on a header — jump to latest first
+            nxt = headers[-1]
+        self._focus_row(nxt)
+        announce(self._displayed[nxt].label)
+
+    def _jump_to_prev_response(self, current_sel: int) -> None:
+        for i in range(current_sel - 1, -1, -1):
+            if self._displayed[i].kind == "header":
+                self._focus_row(i)
+                announce(self._displayed[i].label)
+                return
+
+    def _jump_to_next_response(self, current_sel: int) -> None:
+        for i in range(current_sel + 1, len(self._displayed)):
+            if self._displayed[i].kind == "header":
+                self._focus_row(i)
+                announce(self._displayed[i].label)
+                return
+
     # ----- Cleanup hook -----
     def cancel_worker(self) -> None:
         if self._worker is not None and self._worker.is_alive():
             self._worker.cancel()
             self._worker.join(timeout=3)
+
+
+class SetupWizard(wx.Dialog):
+    """First-run wizard: verify CLI is installed, authenticate, pick projects folder."""
+
+    _STEPS = ["Welcome", "Claude Code CLI", "Sign In", "Projects Folder", "All Done"]
+
+    def __init__(self, parent: Optional[wx.Window], initial_projects_folder: Optional[str] = None):
+        super().__init__(
+            parent,
+            title="Claude Code Reader — Setup",
+            size=(580, 400),
+            style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
+        )
+        self.projects_folder: Optional[str] = initial_projects_folder
+        self._step = 0
+        self._claude_path: Optional[str] = None
+        self._login_thread: Optional[threading.Thread] = None
+
+        self._step_label = wx.StaticText(self, label="")
+        f = self._step_label.GetFont()
+        f.SetWeight(wx.FONTWEIGHT_BOLD)
+        f.SetPointSize(f.GetPointSize() + 2)
+        self._step_label.SetFont(f)
+
+        self._book = wx.Simplebook(self)
+        self._pages = [
+            self._make_welcome(),
+            self._make_cli(),
+            self._make_signin(),
+            self._make_projects(),
+            self._make_done(),
+        ]
+        for page in self._pages:
+            self._book.AddPage(page, "")
+
+        self._back_btn = wx.Button(self, label="Back")
+        self._next_btn = wx.Button(self, label="Next")
+        self._cancel_btn = wx.Button(self, wx.ID_CANCEL, "Cancel")
+        self._back_btn.Bind(wx.EVT_BUTTON, lambda _e: self._go(-1))
+        self._next_btn.Bind(wx.EVT_BUTTON, lambda _e: self._go(+1))
+
+        nav = wx.BoxSizer(wx.HORIZONTAL)
+        nav.Add(self._cancel_btn, 0)
+        nav.AddStretchSpacer()
+        nav.Add(self._back_btn, 0, wx.RIGHT, 8)
+        nav.Add(self._next_btn, 0)
+
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(self._step_label, 0, wx.ALL, 14)
+        root.Add(self._book, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 14)
+        root.Add(wx.StaticLine(self), 0, wx.EXPAND | wx.TOP, 8)
+        root.Add(nav, 0, wx.EXPAND | wx.ALL, 14)
+        self.SetSizer(root)
+
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
+        self._show_step(0)
+
+    # ---- page builders ----
+
+    def _make_welcome(self) -> wx.Panel:
+        p = wx.Panel(self._book)
+        t = wx.StaticText(p, label=(
+            "Welcome to Claude Code Reader.\n\n"
+            "This wizard checks that the Claude Code CLI is installed and that "
+            "you are signed in, then optionally points the app at your projects folder.\n\n"
+            "The whole process takes about a minute."
+        ))
+        t.Wrap(520)
+        s = wx.BoxSizer(wx.VERTICAL)
+        s.Add(t, 0, wx.ALL, 8)
+        p.SetSizer(s)
+        return p
+
+    def _make_cli(self) -> wx.Panel:
+        p = wx.Panel(self._book)
+        self._cli_status = wx.StaticText(p, label="Checking for Claude Code…")
+        self._cli_status.Wrap(520)
+        self._cli_detail = wx.StaticText(p, label="")
+        self._cli_detail.Wrap(520)
+        self._cli_check_btn = wx.Button(p, label="Check Again")
+        self._cli_check_btn.Bind(wx.EVT_BUTTON, lambda _e: self._check_cli())
+        self._cli_check_btn.Hide()
+        s = wx.BoxSizer(wx.VERTICAL)
+        s.Add(self._cli_status, 0, wx.ALL, 8)
+        s.Add(self._cli_detail, 0, wx.LEFT | wx.BOTTOM, 8)
+        s.Add(self._cli_check_btn, 0, wx.LEFT, 8)
+        p.SetSizer(s)
+        return p
+
+    def _make_signin(self) -> wx.Panel:
+        p = wx.Panel(self._book)
+        intro = wx.StaticText(p, label=(
+            "Claude Code Reader needs you to be signed in to Claude.\n\n"
+            "If you have already run 'claude /login' in your terminal and it worked, "
+            "click Already Signed In to skip this step.\n\n"
+            "Otherwise click Sign In — your browser will open to complete authentication."
+        ))
+        intro.Wrap(520)
+        self._signin_status = wx.StaticText(p, label="")
+        self._signin_status.Wrap(520)
+        btn_row = wx.BoxSizer(wx.HORIZONTAL)
+        self._signin_btn = wx.Button(p, label="Sign In")
+        self._signin_btn.Bind(wx.EVT_BUTTON, lambda _e: self._do_login())
+        self._already_btn = wx.Button(p, label="Already Signed In")
+        self._already_btn.Bind(wx.EVT_BUTTON, lambda _e: self._go(+1))
+        btn_row.Add(self._signin_btn, 0, wx.RIGHT, 12)
+        btn_row.Add(self._already_btn, 0)
+        s = wx.BoxSizer(wx.VERTICAL)
+        s.Add(intro, 0, wx.ALL, 8)
+        s.Add(self._signin_status, 0, wx.LEFT | wx.BOTTOM, 8)
+        s.Add(btn_row, 0, wx.LEFT, 8)
+        p.SetSizer(s)
+        return p
+
+    def _make_projects(self) -> wx.Panel:
+        p = wx.Panel(self._book)
+        intro = wx.StaticText(p, label=(
+            "Optionally choose the folder that contains all your projects "
+            "(for example your 'development' or 'repos' folder). "
+            "The app will list its subfolders when you open a new session.\n\n"
+            "You can skip this and set it later from the File menu."
+        ))
+        intro.Wrap(520)
+        self._proj_label = wx.StaticText(p, label=self._proj_display())
+        choose_btn = wx.Button(p, label="Choose Folder…")
+        choose_btn.Bind(wx.EVT_BUTTON, lambda _e: self._pick_folder())
+        s = wx.BoxSizer(wx.VERTICAL)
+        s.Add(intro, 0, wx.ALL, 8)
+        s.Add(self._proj_label, 0, wx.LEFT | wx.BOTTOM, 8)
+        s.Add(choose_btn, 0, wx.LEFT, 8)
+        p.SetSizer(s)
+        return p
+
+    def _make_done(self) -> wx.Panel:
+        p = wx.Panel(self._book)
+        t = wx.StaticText(p, label=(
+            "All done! Claude Code Reader is ready.\n\n"
+            "Type in the Prompt field and press Enter to send.\n"
+            "Press Cmd+R to jump to the latest response.\n"
+            "Press Cmd+/ to pick a slash command.\n"
+            "Press Cmd+Shift+M to cycle permission modes.\n\n"
+            "Click Finish to open the app."
+        ))
+        t.Wrap(520)
+        s = wx.BoxSizer(wx.VERTICAL)
+        s.Add(t, 0, wx.ALL, 8)
+        p.SetSizer(s)
+        return p
+
+    # ---- navigation ----
+
+    def _show_step(self, step: int) -> None:
+        self._step = step
+        self._book.SetSelection(step)
+        n = len(self._STEPS)
+        self._step_label.SetLabel(f"Step {step + 1} of {n}: {self._STEPS[step]}")
+        self._back_btn.Enable(step > 0)
+        if step == n - 1:
+            self._next_btn.SetLabel("Finish")
+        else:
+            self._next_btn.SetLabel("Next")
+        self._next_btn.Enable(True)
+        if step == 1:
+            wx.CallAfter(self._check_cli)
+        self.Layout()
+        announce(f"Step {step + 1} of {n}: {self._STEPS[step]}")
+
+    def _go(self, direction: int) -> None:
+        target = self._step + direction
+        if target < 0:
+            return
+        if target >= len(self._STEPS):
+            self.EndModal(wx.ID_OK)
+            return
+        self._show_step(target)
+
+    def _on_key(self, event: wx.KeyEvent) -> None:
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self.EndModal(wx.ID_CANCEL)
+            return
+        event.Skip()
+
+    # ---- CLI step ----
+
+    def _check_cli(self) -> None:
+        self._claude_path = _find_claude()
+        if self._claude_path:
+            self._cli_status.SetLabel("Claude Code found:")
+            self._cli_detail.SetLabel(self._claude_path)
+            self._cli_check_btn.Hide()
+            self._next_btn.Enable(True)
+        else:
+            self._cli_status.SetLabel(
+                "Claude Code CLI was not found on this computer."
+            )
+            self._cli_detail.SetLabel(
+                "Install it from claude.ai/claude-code (takes about a minute in your "
+                "terminal), then click Check Again."
+            )
+            self._cli_detail.Wrap(520)
+            self._cli_check_btn.Show()
+            self._next_btn.Enable(False)
+        self._pages[1].Layout()
+        self.Layout()
+        announce(self._cli_status.GetLabel())
+
+    # ---- Sign-in step ----
+
+    def _do_login(self) -> None:
+        if not self._claude_path:
+            self._claude_path = _find_claude()
+        if not self._claude_path:
+            self._signin_status.SetLabel(
+                "Claude Code CLI not found. Please complete the previous step first."
+            )
+            announce(self._signin_status.GetLabel())
+            return
+        self._signin_btn.Disable()
+        self._already_btn.Disable()
+        self._next_btn.Disable()
+        self._signin_status.SetLabel(
+            "Waiting for sign-in… Complete authentication in your browser, then return here."
+        )
+        self._pages[2].Layout()
+        self.Layout()
+        announce(self._signin_status.GetLabel())
+        self._login_thread = threading.Thread(target=self._run_login, daemon=True)
+        self._login_thread.start()
+
+    def _run_login(self) -> None:
+        binary = self._claude_path
+        rc = -1
+        try:
+            proc = subprocess.Popen(
+                [binary, "/login"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True,
+            )
+            _out, _ = proc.communicate(timeout=300)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            rc = -1
+        except Exception:
+            rc = -2
+        wx.CallAfter(self._on_login_done, rc)
+
+    def _on_login_done(self, rc: int) -> None:
+        self._signin_btn.Enable()
+        self._already_btn.Enable()
+        self._next_btn.Enable()
+        if rc == 0:
+            self._signin_status.SetLabel("Signed in successfully.")
+            wx.CallAfter(self._go, +1)
+        else:
+            self._signin_status.SetLabel(
+                "Sign-in did not complete (or timed out). "
+                "Try again, or click Already Signed In if you are authenticated."
+            )
+        self._pages[2].Layout()
+        self.Layout()
+        announce(self._signin_status.GetLabel())
+
+    # ---- Projects step ----
+
+    def _proj_display(self) -> str:
+        return f"Selected: {self.projects_folder}" if self.projects_folder else "None selected yet (optional)."
+
+    def _pick_folder(self) -> None:
+        with wx.DirDialog(
+            self,
+            "Choose your Projects folder",
+            defaultPath=self.projects_folder or os.path.expanduser("~"),
+            style=wx.DD_DEFAULT_STYLE,
+        ) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            self.projects_folder = dlg.GetPath()
+        self._proj_label.SetLabel(self._proj_display())
+        self._pages[3].Layout()
+        announce(f"Projects folder: {self.projects_folder}")
 
 
 class MainFrame(wx.Frame):
@@ -1190,11 +1628,15 @@ class MainFrame(wx.Frame):
         id_prev_tab = wx.NewIdRef()
         id_cycle_mode = wx.NewIdRef()
         id_attach = wx.NewIdRef()
+        id_jump_response = wx.NewIdRef()
+        id_slash = wx.NewIdRef()
         self.Bind(wx.EVT_MENU, lambda _e: self._focus_active("prompt"), id=id_focus_prompt)
         self.Bind(wx.EVT_MENU, lambda _e: self._cycle_tab(+1), id=id_next_tab)
         self.Bind(wx.EVT_MENU, lambda _e: self._cycle_tab(-1), id=id_prev_tab)
         self.Bind(wx.EVT_MENU, lambda _e: self._cycle_mode_active(), id=id_cycle_mode)
         self.Bind(wx.EVT_MENU, lambda _e: self._attach_active(), id=id_attach)
+        self.Bind(wx.EVT_MENU, lambda _e: self._jump_to_latest_response(), id=id_jump_response)
+        self.Bind(wx.EVT_MENU, lambda _e: self._slash_active(), id=id_slash)
 
         accel_entries = [
             wx.AcceleratorEntry(wx.ACCEL_CMD, ord("L"), id_focus_prompt),
@@ -1202,6 +1644,8 @@ class MainFrame(wx.Frame):
             wx.AcceleratorEntry(wx.ACCEL_CMD | wx.ACCEL_SHIFT, ord("["), id_prev_tab),
             wx.AcceleratorEntry(wx.ACCEL_CMD | wx.ACCEL_SHIFT, ord("M"), id_cycle_mode),
             wx.AcceleratorEntry(wx.ACCEL_CMD | wx.ACCEL_SHIFT, ord("A"), id_attach),
+            wx.AcceleratorEntry(wx.ACCEL_CMD, ord("R"), id_jump_response),
+            wx.AcceleratorEntry(wx.ACCEL_CMD, ord("/"), id_slash),
         ]
         self._tab_jump_ids: list[wx.WindowIDRef] = []
         for n in range(1, 10):
@@ -1408,6 +1852,16 @@ class MainFrame(wx.Frame):
         if isinstance(page, SessionPanel):
             page.attach_files()
 
+    def _jump_to_latest_response(self) -> None:
+        page = self.notebook.GetCurrentPage()
+        if isinstance(page, SessionPanel):
+            page.jump_to_latest_response()
+
+    def _slash_active(self) -> None:
+        page = self.notebook.GetCurrentPage()
+        if isinstance(page, SessionPanel):
+            page._pick_slash_command()
+
     # ----- Cleanup -----
     def _on_close(self, event: wx.CloseEvent) -> None:
         for i in range(self.notebook.GetPageCount()):
@@ -1441,6 +1895,19 @@ def _bring_to_front() -> None:
 
 def main() -> int:
     app = wx.App(False)
+
+    cfg = _load_config()
+    if not cfg.get("setup_complete") or _find_claude() is None:
+        wizard = SetupWizard(None, cfg.get("projects_folder"))
+        result = wizard.ShowModal()
+        if result == wx.ID_OK:
+            if wizard.projects_folder:
+                cfg["projects_folder"] = wizard.projects_folder
+            cfg["setup_complete"] = True
+            _save_config(cfg)
+        wizard.Destroy()
+        # Even if cancelled, open the app — user may know what they're doing.
+
     frame = MainFrame(initial_cwd=os.getcwd())
     frame.Show()
     frame.Raise()
