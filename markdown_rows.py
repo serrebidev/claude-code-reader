@@ -103,11 +103,16 @@ class Row:
     clean plain text for prose rows, the whole response for the header row.
     """
 
-    kind: str  # "header" | "prose" | "heading" | "list" | "quote" | "code"
+    # "header" | "prose" | "heading" | "list" | "quote" | "code", plus the
+    # live-conversation kinds the GUI adds: "you" (the user's own message),
+    # "thinking" (Claude's reasoning), "tool" (a tool it is running), "result"
+    # (that tool's output).
+    kind: str
     label: str
     payload: str
     response_number: int
     language: Optional[str] = None  # display name, code rows only
+    lang_token: Optional[str] = None  # raw fence info word, code rows only
 
 
 def _is_noise(cp: int) -> bool:
@@ -223,6 +228,12 @@ def _kind_for(open_type: str) -> str:
     return "prose"
 
 
+def _lang_token(info: str) -> str:
+    """First word of a fence info string, exactly as written."""
+    stripped = (info or "").strip()
+    return stripped.split()[0] if stripped else ""
+
+
 def _code_row(tok, response_number: int) -> Row:
     code = tok.content.rstrip("\n")
     lang = _lang_display(tok.info)
@@ -238,6 +249,7 @@ def _code_row(tok, response_number: int) -> Row:
         payload=code,
         response_number=response_number,
         language=lang or None,
+        lang_token=_lang_token(tok.info) or None,
     )
 
 
@@ -297,19 +309,67 @@ def parse_response(text: str, response_number: int) -> List[Row]:
     return rows
 
 
-def reassemble(rows: List[Row], response_number: int) -> str:
-    """Full text of a response, for the 'copy whole response' action.
+# Cues written in front of a row's text when it is copied as part of a
+# transcript, so the copied text still says who or what produced each part.
+# Prose, headings, lists and quotes are Claude's answer itself and get none.
+_TRANSCRIPT_CUES = {
+    "you": "You:",
+    "thinking": "Thinking:",
+    "result": "Result:",
+}
 
-    Uses the header payload (the pristine original, emoji-stripped) when
-    present, else joins the segment payloads with blank lines.
+
+def _transcript_block(row: Row) -> str:
+    """One row rendered for the clipboard, cue included, code in a fence."""
+    if row.kind == "code":
+        return f"```{row.lang_token or ''}\n{row.payload}\n```"
+    cue = _TRANSCRIPT_CUES.get(row.kind)
+    if cue:
+        return f"{cue} {row.payload}" if row.payload else cue
+    return row.payload
+
+
+def reassemble(rows: List[Row], response_number: int) -> str:
+    """Everything the list holds for one response, for 'copy whole response'.
+
+    Walks that response's rows in list order — your own message, thinking, tool
+    steps, tool results and the answer itself — so the clipboard gets the whole
+    block from start to finish, exactly as it reads on screen. Code rows come
+    back fenced; the rest are prefixed with the same cue the row announces.
+
+    The header row is skipped: its payload is the answer text that the prose and
+    code rows already carry. If a response somehow has nothing but a header (no
+    segments arrived), its payload is used so the copy is never empty.
     """
+    blocks: List[str] = []
+    header_payload = ""
     for row in rows:
-        if row.response_number == response_number and row.kind == "header":
-            if row.payload:
-                return row.payload
-    segments = [
-        r.payload
-        for r in rows
-        if r.response_number == response_number and r.kind != "header"
-    ]
-    return "\n\n".join(segments)
+        if row.response_number != response_number:
+            continue
+        if row.kind == "header":
+            header_payload = header_payload or row.payload
+            continue
+        block = _transcript_block(row)
+        if block:
+            blocks.append(block)
+    if not blocks:
+        return header_payload
+    return "\n\n".join(blocks)
+
+
+def reassemble_all(rows: List[Row]) -> str:
+    """Every row in the list, start to finish, for 'copy whole conversation'.
+
+    Same rendering as :func:`reassemble`, in one run over the whole list, with
+    each response header kept as a ``Response N`` line so the responses stay
+    told apart.
+    """
+    blocks: List[str] = []
+    for row in rows:
+        if row.kind == "header":
+            blocks.append(f"Response {row.response_number}")
+            continue
+        block = _transcript_block(row)
+        if block:
+            blocks.append(block)
+    return "\n\n".join(blocks)

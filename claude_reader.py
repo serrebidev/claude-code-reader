@@ -22,18 +22,26 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, List, Optional
 
 import wx
 
-from markdown_rows import Row, parse_response, reassemble
+from markdown_rows import (
+    Row,
+    _strip_noise,
+    parse_response,
+    reassemble,
+    reassemble_all,
+)
 
 # Optional macOS-only path for posting NSAccessibility announcements so
 # VoiceOver speaks a label when focus enters fields it would otherwise
@@ -56,14 +64,35 @@ if platform.system() == "Darwin":
 else:
     _MAC_ANNOUNCE = False
 
+# Windows has no equivalent of the NSAccessibility announcement API, and neither
+# NVDA nor JAWS speaks a status-bar change on its own. accessible_output2 talks
+# to whichever reader is running (NVDA controller client, JAWS COM, SAPI as a
+# last resort), which is what makes live narration audible on Windows.
+_SPEAKER = None
+if platform.system() == "Windows":
+    try:
+        from accessible_output2.outputs.auto import Auto as _AutoOutput  # type: ignore
+
+        _SPEAKER = _AutoOutput()
+    except Exception:  # library missing, or no usable output found
+        _SPEAKER = None
+
 
 def announce(text: str) -> None:
     """Speak `text` via the screen reader without stealing focus.
 
-    macOS uses the NSAccessibility announcement API. On other platforms this is
-    a no-op; callers also mirror the message to the status bar so NVDA / JAWS
-    users have a fallback they can point their review cursor at.
+    macOS uses the NSAccessibility announcement API; Windows goes through
+    accessible_output2. Callers also mirror the message to the status bar so
+    there is a fallback the review cursor can reach.
     """
+    if _SPEAKER is not None:
+        try:
+            # interrupt=False so a long narration is queued behind whatever the
+            # reader is already saying instead of chopping it off.
+            _SPEAKER.speak(text, interrupt=False)
+        except Exception:
+            pass
+        return
     if not _MAC_ANNOUNCE:
         return
     app = NSApp()
@@ -91,14 +120,23 @@ CLAUDE_BIN = "claude"
 # (/usr/bin:/bin:/usr/sbin:/sbin) and miss Homebrew, nvm, the official
 # ~/.claude/local installer, etc. Windows GUI apps usually inherit the
 # user PATH, but installs to non-default npm prefixes can still miss it.
+def _native_bin_dir() -> Path:
+    """Where the official native installer puts the launcher, every platform."""
+    return Path.home() / ".local" / "bin"
+
+
 def _fallback_claude_paths() -> tuple[Path, ...]:
     home = Path.home()
     if platform.system() == "Windows":
         appdata = os.environ.get("APPDATA", str(home / "AppData" / "Roaming"))
         local_appdata = os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local"))
         candidates: list[Path] = []
-        for name in ("claude.cmd", "claude.exe", "claude.ps1"):
+        for name in ("claude.exe", "claude.cmd", "claude.ps1"):
             candidates.extend([
+                # Native installer (install.ps1 / install.cmd) — the default.
+                _native_bin_dir() / name,
+                # WinGet's shim directory.
+                Path(local_appdata) / "Microsoft" / "WinGet" / "Links" / name,
                 Path(appdata) / "npm" / name,
                 home / ".claude" / "local" / name,
                 home / ".volta" / "bin" / name,
@@ -106,12 +144,49 @@ def _fallback_claude_paths() -> tuple[Path, ...]:
             ])
         return tuple(candidates)
     return (
+        _native_bin_dir() / "claude",
         home / ".claude" / "local" / "claude",
         Path("/opt/homebrew/bin/claude"),
         Path("/usr/local/bin/claude"),
         home / ".npm-global" / "bin" / "claude",
         home / ".volta" / "bin" / "claude",
     )
+
+
+def _login_shell() -> Optional[str]:
+    """The user's real login shell, if there is one (POSIX only)."""
+    if platform.system() == "Windows":
+        return None
+    shell = os.environ.get("SHELL")
+    return shell if shell and os.path.isfile(shell) else None
+
+
+def _login_shell_which(name: str) -> Optional[str]:
+    """Resolve *name* the way a fresh Terminal window would.
+
+    A GUI app launched from Finder or the Dock inherits a minimal PATH, so this
+    is both how we find a CLI the user can run and how we tell whether their
+    shell startup files would find it. `command -v` is POSIX and also works in
+    fish, so this covers zsh, bash and fish alike.
+    """
+    shell = _login_shell()
+    if shell is None:
+        return None
+    try:
+        result = subprocess.run(
+            [shell, "-l", "-c", f"command -v {name}"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    path = result.stdout.strip().splitlines()[-1].strip()
+    if path and os.path.isfile(path) and os.access(path, os.X_OK):
+        return path
+    return None
 
 
 def _find_claude() -> Optional[str]:
@@ -128,25 +203,394 @@ def _find_claude() -> Optional[str]:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
 
-    # Login-shell fallback only makes sense on POSIX systems with a real shell.
-    if platform.system() == "Windows":
-        return None
-    shell = os.environ.get("SHELL")
-    if shell and os.path.isfile(shell):
+    return _login_shell_which(CLAUDE_BIN)
+
+
+# ---------------------------------------------------------------------------
+# Installing Claude Code, and making it visible to every shell.
+#
+# Both official native installers are documented at code.claude.com/docs/en/setup.
+# Neither needs administrator rights or Node.js: they drop a real binary in
+# ~/.local/bin and self-update from then on.
+# ---------------------------------------------------------------------------
+
+WINDOWS_INSTALL_PS1_URL = "https://claude.ai/install.ps1"
+POSIX_INSTALL_SH_URL = "https://claude.ai/install.sh"
+
+# CREATE_NO_WINDOW: without it every helper process flashes a console window,
+# which also steals focus away from the screen reader mid-install.
+_NO_WINDOW = 0x08000000 if platform.system() == "Windows" else 0
+
+
+def _no_window_kwargs() -> dict:
+    return {"creationflags": _NO_WINDOW} if _NO_WINDOW else {}
+
+
+def _same_dir(a: str, b: str) -> bool:
+    """Compare two directory strings the way the platform resolves them.
+
+    ``normcase`` folds case and slashes on Windows and is a no-op on POSIX,
+    which is what we want: PATH is case-insensitive on one and not the other.
+    ``$HOME`` / ``%USERPROFILE%`` style references are expanded, since PATH
+    entries are routinely written that way and comparing them literally would
+    append a duplicate entry on every launch.
+    """
+    def norm(p: str) -> str:
+        p = os.path.expandvars(os.path.expanduser(p.strip().strip('"')))
+        return os.path.normcase(os.path.normpath(p))
+    return bool(a.strip()) and norm(a) == norm(b)
+
+
+def _windows_persistent_path_dirs() -> List[str]:
+    """Every directory on the *persistent* PATH — user PATH plus system PATH.
+
+    This is what a freshly opened cmd, PowerShell 5, pwsh or Windows Terminal
+    tab composes its PATH from, which is not necessarily what this process
+    inherited. Checking the registry rather than ``os.environ`` is the only way
+    to know whether `claude` will actually resolve in a new terminal.
+    """
+    import winreg
+
+    dirs: List[str] = []
+    for root, subkey in (
+        (winreg.HKEY_CURRENT_USER, r"Environment"),
+        (winreg.HKEY_LOCAL_MACHINE,
+         r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+    ):
         try:
-            result = subprocess.run(
-                [shell, "-l", "-c", "command -v claude"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if result.returncode == 0 and result.stdout.strip():
-            path = result.stdout.strip().splitlines()[-1]
-            if path and os.path.isfile(path) and os.access(path, os.X_OK):
-                return path
+            with winreg.OpenKey(root, subkey) as key:
+                value, _type = winreg.QueryValueEx(key, "Path")
+        except OSError:
+            continue
+        if isinstance(value, str):
+            dirs.extend(p for p in value.split(os.pathsep) if p.strip())
+    return dirs
+
+
+def _posix_persistent_path_dirs() -> List[str]:
+    """The PATH a fresh Terminal window would have.
+
+    Asks the user's own login shell, so whatever their .zprofile / .zshrc /
+    .bash_profile / fish config builds up is what we see — the same PATH they
+    would get by opening Terminal or iTerm and typing `claude`. Printed one per
+    line because in fish ``$PATH`` is a list, not a colon-joined string.
+    """
+    shell = _login_shell()
+    if shell is None:
+        return []
+    if os.path.basename(shell) == "fish":
+        # fish's $PATH is a real list, so this is already space-safe.
+        script = "for p in $PATH; echo $p; end"
+    else:
+        # Split on the colon with tr rather than by word-splitting: PATH
+        # entries containing spaces are normal on macOS (/Applications/...)
+        # and word-splitting would shred them into fragments.
+        script = 'printf \'%s\\n\' "$PATH" | tr ":" "\\n"'
+    try:
+        result = subprocess.run(
+            [shell, "-l", "-c", script],
+            capture_output=True, text=True, timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if result.returncode != 0:
+        return []
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def _is_on_persistent_path(directory: Path) -> bool:
+    """Would a newly opened terminal find things in *directory*?
+
+    Deliberately not a check of ``os.environ``: this process may have inherited
+    a PATH that a fresh terminal will not have, or vice versa.
+    """
+    try:
+        if platform.system() == "Windows":
+            dirs = _windows_persistent_path_dirs()
+        else:
+            dirs = _posix_persistent_path_dirs()
+            if not dirs:
+                return True  # No usable login shell to ask — don't cry wolf.
+        return any(_same_dir(p, str(directory)) for p in dirs)
+    except Exception:
+        return True  # Never block the user on a check we couldn't run.
+
+
+def _broadcast_environment_change() -> None:
+    """Tell Explorer (and everything else) that the environment changed.
+
+    Without this broadcast a newly opened terminal still inherits Explorer's
+    stale copy of the environment, so a PATH edit appears to do nothing until
+    the user signs out and back in.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        HWND_BROADCAST = 0xFFFF
+        WM_SETTINGCHANGE = 0x001A
+        SMTO_ABORTIFHUNG = 0x0002
+
+        send = ctypes.windll.user32.SendMessageTimeoutW
+        send.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_wchar_p,
+            wintypes.UINT, wintypes.UINT, ctypes.POINTER(wintypes.DWORD),
+        ]
+        send.restype = wintypes.LPARAM
+        result = wintypes.DWORD()
+        send(HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment",
+             SMTO_ABORTIFHUNG, 5000, ctypes.byref(result))
+    except Exception:
+        pass
+
+
+def _add_to_process_path(directory: Path) -> None:
+    """Make the directory usable in *this* process without a restart."""
+    entry = str(directory)
+    current = os.environ.get("PATH", "")
+    if not any(_same_dir(p, entry) for p in current.split(os.pathsep) if p.strip()):
+        os.environ["PATH"] = entry + os.pathsep + current
+
+
+def _path_with_entry(current: str, directory: str) -> Optional[str]:
+    """The PATH string *current* with *directory* appended, or None if present.
+
+    Kept separate from the registry write so the string surgery — the part that
+    can wreck someone's PATH — is testable on its own.
+    """
+    entries = [p for p in current.split(os.pathsep) if p.strip()]
+    if any(_same_dir(p, directory) for p in entries):
+        return None
+    entries.append(directory)
+    return os.pathsep.join(entries)
+
+
+def _shell_profile_file() -> Path:
+    """The startup file to extend for the user's login shell.
+
+    zsh is the default on macOS since Catalina; ``.zshrc`` is read by both
+    interactive login and non-login shells, so it is the one place that covers
+    Terminal, iTerm and a shell opened inside an editor. Bash on macOS reads
+    ``.bash_profile`` for login shells (which is what Terminal opens) while
+    Linux desktops open non-login shells that read ``.bashrc``.
+    """
+    home = Path.home()
+    shell = os.path.basename(_login_shell() or "")
+    if shell == "zsh":
+        return home / ".zshrc"
+    if shell == "fish":
+        return home / ".config" / "fish" / "config.fish"
+    if shell == "bash":
+        if platform.system() == "Darwin":
+            return home / ".bash_profile"
+        return home / ".bashrc"
+    return home / ".profile"
+
+
+PATH_STANZA_MARKER = "# Added by Claude Code Reader"
+
+
+def _path_export_line(directory: Path, shell: str) -> str:
+    """The one line that puts *directory* on PATH for the given shell.
+
+    Separators are forced to POSIX form — the line we are composing is shell
+    script, not a host path, so it must read the same whatever built it.
+    """
+    # Written against $HOME rather than the expanded path, so the profile stays
+    # portable and reads the way a person would have written it by hand.
+    home = Path.home().as_posix()
+    text = directory.as_posix()
+    if text == home or text.startswith(home + "/"):
+        text = "$HOME" + text[len(home):]
+    if shell == "fish":
+        return f'fish_add_path "{text}"'
+    return f'export PATH="{text}:$PATH"'
+
+
+def ensure_on_posix_path(directory: Path) -> Optional[str]:
+    """Add *directory* to PATH for future terminal sessions on macOS / Linux.
+
+    Appends an export line to the login shell's startup file — the equivalent
+    of the registry write on Windows, and the only way to affect terminals the
+    user opens later. Returns the file that was changed, or None if nothing
+    needed changing. Raises OSError if the write fails.
+    """
+    if _is_on_persistent_path(directory):
+        return None
+
+    profile = _shell_profile_file()
+    line = _path_export_line(directory, os.path.basename(_login_shell() or ""))
+    try:
+        existing = profile.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        existing = ""
+    # Appending twice would leave a duplicate stanza in a file the user owns.
+    if line in existing:
+        return None
+
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    with open(profile, "a", encoding="utf-8") as fh:
+        # Lead with a newline: the file may not end with one, and appending to
+        # a half-finished last line would corrupt it.
+        fh.write(f"\n{PATH_STANZA_MARKER}\n{line}\n")
+    return str(profile)
+
+
+def ensure_on_path(directory: Path) -> Optional[str]:
+    """Make *directory* reachable from a terminal, persistently.
+
+    Returns a description of what was changed, or None if nothing needed
+    changing. Raises OSError if the change could not be written.
+    """
+    _add_to_process_path(directory)
+    if platform.system() == "Windows":
+        return "your user PATH" if ensure_on_windows_path(directory) else None
+    return ensure_on_posix_path(directory)
+
+
+def ensure_on_windows_path(directory: Path) -> bool:
+    """Append *directory* to the user's persistent PATH if it isn't there.
+
+    Writes ``HKCU\\Environment``, which cmd, PowerShell 5.1, pwsh 7 and Windows
+    Terminal all read when they start, so one entry covers every shell. `setx`
+    is deliberately not used — it silently truncates PATH at 1024 characters.
+
+    Returns True when an entry was added, False when it was already present.
+    Raises OSError if the registry write fails.
+    """
+    _add_to_process_path(directory)
+    if platform.system() != "Windows":
+        return False
+
+    import winreg  # after the platform check — the module is Windows-only
+
+    with winreg.OpenKey(
+        winreg.HKEY_CURRENT_USER, r"Environment", 0,
+        winreg.KEY_READ | winreg.KEY_WRITE,
+    ) as key:
+        try:
+            current, regtype = winreg.QueryValueEx(key, "Path")
+        except OSError:
+            current, regtype = "", winreg.REG_EXPAND_SZ
+        if not isinstance(current, str):
+            current, regtype = "", winreg.REG_EXPAND_SZ
+        updated = _path_with_entry(current, str(directory))
+        if updated is None:
+            return False
+        # Preserve REG_EXPAND_SZ when that's what's there: existing entries may
+        # contain %USERPROFILE% and rewriting the value as REG_SZ would leave
+        # those literal, breaking the rest of the user's PATH.
+        if regtype not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+            regtype = winreg.REG_EXPAND_SZ
+        winreg.SetValueEx(key, "Path", 0, regtype, updated)
+
+    _broadcast_environment_change()
+    return True
+
+
+def _powershell_exe() -> Optional[str]:
+    """Windows PowerShell first — it ships with Windows 11, pwsh may not."""
+    for name in ("powershell.exe", "powershell", "pwsh.exe", "pwsh"):
+        found = shutil.which(name)
+        if found:
+            return found
     return None
+
+
+def _install_argv() -> Optional[List[str]]:
+    """The command that runs the official native installer for this platform.
+
+    None when the prerequisites aren't there — no PowerShell on Windows, no
+    curl or shell on macOS / Linux.
+    """
+    if platform.system() == "Windows":
+        shell = _powershell_exe()
+        if shell is None:
+            return None
+        return [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+                "Bypass", "-Command", f"irm {WINDOWS_INSTALL_PS1_URL} | iex"]
+
+    # macOS ships both curl and bash; a Linux box without curl is possible.
+    if shutil.which("curl") is None:
+        return None
+    shell = shutil.which("bash") or shutil.which("sh")
+    if shell is None:
+        return None
+    return [shell, "-c", f"curl -fsSL {POSIX_INSTALL_SH_URL} | bash"]
+
+
+def _missing_prereq_message() -> str:
+    if platform.system() == "Windows":
+        return ("Could not find PowerShell on this computer, so the installer "
+                "cannot be run automatically.")
+    return ("Could not find curl and bash on this computer, so the installer "
+            "cannot be run automatically.")
+
+
+def _path_shells() -> str:
+    """The shells worth naming when telling the user to open a new terminal."""
+    if platform.system() == "Windows":
+        return "cmd, PowerShell, pwsh and Windows Terminal"
+    return "Terminal and iTerm"
+
+
+def install_claude(log: Callable[[str], None]) -> Optional[str]:
+    """Run the official native installer for this platform and put it on PATH.
+
+    Streams installer output line by line to *log* (so the caller can show and
+    speak progress) and returns the path to the installed binary, or None if
+    the install did not produce a working `claude`.
+    """
+    argv = _install_argv()
+    if argv is None:
+        log(_missing_prereq_message())
+        return None
+
+    log("Downloading and running the Claude Code installer. "
+        "This usually takes under a minute.")
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_no_window_kwargs(),
+        )
+    except OSError as exc:
+        log(f"The installer could not be started: {exc}")
+        return None
+
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        line = line.rstrip()
+        if line:
+            log(line)
+    rc = proc.wait()
+
+    # The installer's own exit code is advisory — what matters is whether a
+    # working binary exists afterwards, so look before reporting failure.
+    _add_to_process_path(_native_bin_dir())
+    binary = _find_claude()
+    if binary is None:
+        log(f"The installer finished with exit code {rc} but `claude` was not "
+            "found afterwards.")
+        return None
+
+    log(f"Installed: {binary}")
+    folder = Path(binary).parent
+    try:
+        changed = ensure_on_path(folder)
+        if changed:
+            log(f"Added {folder} to {changed}. Open a new terminal window for "
+                f"{_path_shells()} to see it.")
+        else:
+            log(f"Already on your PATH — `claude` will work in {_path_shells()}.")
+    except OSError as exc:
+        log(f"Installed, but adding it to PATH failed: {exc}")
+    return binary
 
 
 AUTH_ERROR_MARKERS = (
@@ -182,6 +626,185 @@ def _check_auth_quick(binary: str) -> bool:
         return True
     except OSError:
         return False
+
+
+# ----- /model: what the CLI currently offers -----
+# Nothing here is hard-coded as truth: the model aliases and effort levels are
+# read back from the installed CLI every time the dialog opens, because both
+# lists change as Claude Code ships new models. These constants are only the
+# last-resort fallback for when the probe fails (offline, CLI missing, output
+# format changed).
+_FALLBACK_MODELS = ["default", "opus", "sonnet", "haiku", "fable", "opusplan"]
+_FALLBACK_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+# Shown first in both combo boxes: leave the flag off and let the CLI decide.
+DEFAULT_CHOICE = "(CLI default)"
+# Probing costs a CLI start-up (~2 seconds), so results are reused for a while
+# and refreshed in the background. A tab warms its own cache when it opens, so
+# the first /model of a session is usually instant too.
+PROBE_TTL_SECONDS = 900
+
+
+def _keep_choice(current: str) -> str:
+    """First combo-box entry: pass no flag, and say what that currently means."""
+    return f"{DEFAULT_CHOICE} — currently {current}" if current else DEFAULT_CHOICE
+
+
+@dataclass
+class ModelOptions:
+    """What `claude` reports it can be asked for, plus what it is using now."""
+
+    models: List[str]
+    efforts: List[str]
+    current_model: str = ""   # display name, e.g. "Opus 5"
+    current_effort: str = ""  # e.g. "medium"
+    error: str = ""           # non-empty when the probe fell back to defaults
+    from_cache: bool = False  # served from a recent probe, not a fresh one
+
+
+def _parse_model_aliases(text: str) -> List[str]:
+    """Model names out of the CLI's `/model` usage line.
+
+    The line looks like::
+
+        Usage: /model <name>. Available: sonnet, opus, ..., or a full model ID.
+    """
+    match = re.search(r"Available:\s*(.+)", text, re.I)
+    if not match:
+        return []
+    tail = match.group(1).strip().rstrip(".")
+    names: List[str] = []
+    for part in tail.split(","):
+        name = part.strip().rstrip(".")
+        # Drop the trailing prose ("or a full model ID") and any stray blanks;
+        # every real alias or model ID is a single word.
+        if not name or " " in name:
+            continue
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def _parse_current_model(text: str) -> tuple[str, str]:
+    """(display name, effort) from the CLI's `Current model:` status line."""
+    match = re.search(r"Current model:\s*([^\n(]+)(?:\(effort:\s*([^)]*)\))?", text, re.I)
+    if not match:
+        return "", ""
+    return match.group(1).strip(), (match.group(2) or "").strip()
+
+
+def _parse_effort_levels(help_text: str) -> List[str]:
+    """Effort levels out of the `--effort <level>` entry in `claude --help`.
+
+    The help text is hard-wrapped, so it is flattened before matching:
+    ``--effort <level> Effort level for the current session (low, medium, …)``.
+    """
+    flat = " ".join(help_text.split())
+    match = re.search(r"--effort <level>(.*?)(?=\s--\w|$)", flat)
+    if not match:
+        return []
+    inner = re.search(r"\(([^)]*)\)", match.group(1))
+    if not inner:
+        return []
+    levels = [p.strip() for p in inner.group(1).split(",")]
+    return [lv for lv in levels if lv and " " not in lv]
+
+
+def _run_claude(binary: str, args: List[str], cwd: Optional[str], timeout: int) -> str:
+    """Run the CLI and return stdout+stderr, or "" if it could not be run."""
+    try:
+        result = subprocess.run(
+            [binary, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return (result.stdout or "") + (result.stderr or "")
+
+
+_probe_lock = threading.Lock()
+# (cwd, cli stamp) -> (when it was probed, what came back). Keyed by the CLI's
+# path+mtime+size so upgrading Claude Code invalidates everything at once.
+_probe_cache: dict[tuple[str, str], tuple[float, ModelOptions]] = {}
+
+
+def _cli_stamp(binary: str) -> str:
+    try:
+        st = os.stat(binary)
+        return f"{binary}|{int(st.st_mtime)}|{st.st_size}"
+    except OSError:
+        return binary
+
+
+def cached_model_options(cwd: Optional[str], max_age: float) -> Optional[ModelOptions]:
+    """A probe result no older than `max_age` seconds, or None. Never blocks."""
+    binary = _find_claude()
+    if binary is None or max_age <= 0:
+        return None
+    key = (cwd or "", _cli_stamp(binary))
+    with _probe_lock:
+        entry = _probe_cache.get(key)
+    if entry is None or (time.time() - entry[0]) > max_age:
+        return None
+    return replace(entry[1], from_cache=True)
+
+
+def probe_model_options(cwd: Optional[str] = None, max_age: float = 0) -> ModelOptions:
+    """Ask the installed CLI which models and effort levels it accepts.
+
+    Also reports the model and effort the CLI says it is using right now. Pass
+    `max_age` to accept a recent cached answer instead of shelling out — with
+    0 (the default) it always asks the CLI, which costs a CLI start-up, so this
+    is blocking: call it off the GUI thread.
+    """
+    binary = _find_claude()
+    if binary is None:
+        return ModelOptions(
+            list(_FALLBACK_MODELS),
+            list(_FALLBACK_EFFORTS),
+            error="Claude Code was not found, so this is the built-in list.",
+        )
+
+    fresh = cached_model_options(cwd, max_age)
+    if fresh is not None:
+        return fresh
+
+    # The two probes are independent, so the help text is fetched while the
+    # slower `/model` status call is still running.
+    help_text: List[str] = []
+    help_thread = threading.Thread(
+        target=lambda: help_text.append(_run_claude(binary, ["--help"], None, 30)),
+        daemon=True,
+    )
+    help_thread.start()
+    # `/model` with no argument only prints status — it does not start a turn.
+    status = _run_claude(binary, ["-p", "/model", "--output-format", "text"], cwd, 45)
+    models = _parse_model_aliases(status)
+    current_model, current_effort = _parse_current_model(status)
+    help_thread.join(30)
+    efforts = _parse_effort_levels(help_text[0] if help_text else "")
+
+    problems = []
+    if not models:
+        models = list(_FALLBACK_MODELS)
+        problems.append("model list")
+    if not efforts:
+        efforts = list(_FALLBACK_EFFORTS)
+        problems.append("effort levels")
+    error = ""
+    if problems:
+        error = f"Could not read the {' and '.join(problems)} from Claude Code; showing the built-in list."
+    options = ModelOptions(models, efforts, current_model, current_effort, error)
+    if not problems:
+        # Only a clean answer is worth reusing; a failed probe should be retried.
+        with _probe_lock:
+            _probe_cache[(cwd or "", _cli_stamp(binary))] = (time.time(), options)
+    return options
 
 
 # Permission modes accepted by `claude --permission-mode`. Each entry is
@@ -251,8 +874,8 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/login", "Switch Claude account or re-authenticate"),
     ("/logout", "Sign out of Claude"),
     ("/memory", "Open memory files in the editor"),
-    ("/model", "Show or switch the AI model for this session"),
-    ("/model [model-id]", "Switch to a specific model (e.g. claude-opus-4-8)"),
+    ("/model", "Pick the model and effort level in a dialog [native]"),
+    ("/model [model-id]", "Switch straight to a model, e.g. /model opus high [native]"),
     ("/pr_comments", "View pull request comments"),
     ("/release-notes", "Show Claude Code release notes"),
     ("/review", "Review a file or directory"),
@@ -263,6 +886,65 @@ _CYCLE_VALUES = ["default", "acceptEdits", "plan"]
 _MODE_LABELS = [label for _v, label, _d in PERMISSION_MODES]
 _MODE_VALUES = [value for value, _l, _d in PERMISSION_MODES]
 _MODE_DESCRIPTIONS = {value: desc for value, _l, desc in PERMISSION_MODES}
+
+
+def _claude_settings_files(cwd: str) -> List[Path]:
+    """Claude Code's own settings files, lowest precedence first.
+
+    Same order the CLI itself uses: your user settings, then the project's
+    checked-in settings, then the project's local (git-ignored) settings.
+    """
+    user_dir = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+    project = Path(cwd) / ".claude"
+    return [
+        Path(user_dir) / "settings.json",
+        project / "settings.json",
+        project / "settings.local.json",
+    ]
+
+
+def _claude_config_permission_mode(cwd: str) -> str:
+    """``permissions.defaultMode`` from Claude Code's settings, or "" if unset."""
+    found = ""
+    for path in _claude_settings_files(cwd):
+        try:
+            with open(path, "r", encoding="utf-8-sig") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        perms = data.get("permissions")
+        if not isinstance(perms, dict):
+            continue
+        mode = perms.get("defaultMode")
+        if isinstance(mode, str) and mode in _MODE_VALUES:
+            found = mode  # later file wins
+    return found
+
+
+def _default_permission_mode(cwd: str) -> str:
+    """The mode a new session tab starts in.
+
+    Your last choice in this app wins, because it was made deliberately.
+    Failing that we use whatever Claude Code itself is configured to use, so
+    the app matches the CLI instead of always starting at "default".
+    """
+    saved = _load_config().get("permission_mode")
+    if isinstance(saved, str) and saved in _MODE_VALUES:
+        return saved
+    return _claude_config_permission_mode(cwd) or "default"
+
+
+def _remember_permission_mode(value: str) -> None:
+    """Persist a mode change so it survives restarts and new tabs."""
+    if value not in _MODE_VALUES:
+        return
+    cfg = _load_config()
+    if cfg.get("permission_mode") == value:
+        return
+    cfg["permission_mode"] = value
+    _save_config(cfg)
 
 
 def _looks_like_auth_error(text: str) -> bool:
@@ -276,6 +958,78 @@ def _short_label(path: str) -> str:
     """Tab label: directory basename, or full path if at the filesystem root."""
     name = Path(path).name
     return name or path
+
+
+def _tool_use_label(name: str, params: dict) -> str:
+    """One spoken line describing the tool Claude just invoked.
+
+    This is the narration that answers "what is it doing right now" — the CLI
+    does not forward thinking blocks in print mode, so the tool calls are the
+    live signal. Phrased as an action ("Reading foo.py") rather than a raw tool
+    name and JSON blob.
+    """
+    def first(*keys: str) -> str:
+        for key in keys:
+            value = params.get(key)
+            if isinstance(value, str) and value.strip():
+                return " ".join(value.split())
+        return ""
+
+    target = first("file_path", "path", "notebook_path")
+    short = os.path.basename(target) if target else ""
+
+    if name == "Read":
+        return f"Reading {short}" if short else "Reading a file"
+    if name in ("Edit", "NotebookEdit"):
+        return f"Editing {short}" if short else "Editing a file"
+    if name == "Write":
+        return f"Writing {short}" if short else "Writing a file"
+    if name in ("Bash", "PowerShell"):
+        cmd = first("command")
+        return f"Running: {cmd}" if cmd else f"Running a {name} command"
+    if name in ("Grep", "Glob"):
+        pattern = first("pattern")
+        return f"Searching for {pattern}" if pattern else "Searching"
+    if name in ("WebFetch", "WebSearch"):
+        what = first("url", "query")
+        return f"Fetching {what}" if what else "Searching the web"
+    if name == "Task":
+        return f"Delegating: {first('description') or 'a subtask'}"
+    if name == "TodoWrite":
+        return "Updating the task list"
+    detail = first("description", "command", "query", "prompt")
+    return f"Using {name}: {detail}" if detail else f"Using {name}"
+
+
+def _tool_result_text(content: object) -> str:
+    """Plain text of a tool's result, whatever shape the CLI delivers it in.
+
+    ``tool_result`` content is sometimes a bare string (most tools) and sometimes
+    a list of typed blocks (``{"type": "text", "text": …}`` plus images). We keep
+    the text and note any image so the actual *output* of the tool can be shown.
+    """
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text":
+                parts.append(str(block.get("text") or ""))
+            elif block.get("type") == "image":
+                parts.append("[image]")
+        return "\n".join(p for p in parts if p).strip()
+    return ""
+
+
+def _result_label(text: str) -> str:
+    """Short, screen-reader-friendly preview line for a result row."""
+    first = next((ln for ln in text.splitlines() if ln.strip()), "")
+    first = " ".join(first.split())
+    if len(first) > 100:
+        first = first[:99] + "…"
+    return f"Result: {first}" if first else "Result"
 
 
 def _config_dir() -> Path:
@@ -307,20 +1061,32 @@ def _save_config(cfg: dict) -> None:
         pass
 
 
-def _list_projects(base: str) -> List[tuple[str, str]]:
-    """Immediate, non-hidden subfolders of `base` as (name, full_path), sorted."""
-    try:
-        entries = sorted(os.listdir(base), key=str.lower)
-    except OSError:
-        return []
-    projects: List[tuple[str, str]] = []
-    for name in entries:
-        if name.startswith("."):
-            continue
-        full = os.path.join(base, name)
-        if os.path.isdir(full):
-            projects.append((name, full))
-    return projects
+class _Settings:
+    """User preferences that change how a run is presented, saved to config.
+
+    ``live_rows`` defaults to on; ``speak_live`` defaults to off, so activity
+    appears in the list as it happens but nothing is spoken aloud until you
+    turn speaking on in Options. Turning both off restores the
+    pre-live-narration behaviour: nothing appears until the turn ends, and
+    nothing is spoken. ``text_view`` swaps the responses list for a read-only
+    edit field and defaults to off.
+    """
+
+    def __init__(self) -> None:
+        cfg = _load_config()
+        self.live_rows = bool(cfg.get("live_rows", True))
+        self.speak_live = bool(cfg.get("speak_live", False))
+        self.text_view = bool(cfg.get("text_view", False))
+
+    def save(self) -> None:
+        cfg = _load_config()
+        cfg["live_rows"] = self.live_rows
+        cfg["speak_live"] = self.speak_live
+        cfg["text_view"] = self.text_view
+        _save_config(cfg)
+
+
+SETTINGS = _Settings()
 
 
 def _resource_dir() -> str:
@@ -478,8 +1244,12 @@ class ClaudeWorker(threading.Thread):
         session_id: Optional[str],
         cwd: str,
         permission_mode: str,
+        *,
+        model: str = "",
+        effort: str = "",
         on_session: Callable[[str], None],
         on_started: Callable[[], None],
+        on_activity: Callable[[str, str], None],
         on_complete: Callable[[str], None],
         on_failed: Callable[[str], None],
         on_done: Callable[[], None],
@@ -489,15 +1259,64 @@ class ClaudeWorker(threading.Thread):
         self._session_id = session_id
         self._cwd = cwd
         self._permission_mode = permission_mode
+        self._model = model
+        self._effort = effort
         self._on_session = on_session
         self._on_started = on_started
+        self._on_activity = on_activity
         self._on_complete = on_complete
         self._on_failed = on_failed
         self._on_done = on_done
         self._proc: Optional[subprocess.Popen] = None
         self._cancelled = False
+        # Set once the process is up and the opening prompt has gone in, cleared
+        # when the turn ends. Guards `steer()` against writing to a pipe that is
+        # not there yet (or is already gone).
+        self._accepting_input = threading.Event()
+        self._write_lock = threading.Lock()
+
+    def _write_message(self, text: str) -> bool:
+        """Push one user message into the running process. False if it failed."""
+        proc = self._proc
+        if proc is None or proc.stdin is None:
+            return False
+        payload = json.dumps(
+            {
+                "type": "user",
+                "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+            }
+        )
+        try:
+            with self._write_lock:
+                proc.stdin.write(payload + "\n")
+                proc.stdin.flush()
+        except (OSError, ValueError):
+            # Pipe closed underneath us — the turn finished as we wrote.
+            return False
+        return True
+
+    def steer(self, text: str) -> bool:
+        """Send a follow-up message into the turn that is already running.
+
+        Returns False if the run is no longer listening, so the caller can put
+        the text back in the prompt box rather than silently dropping it.
+        """
+        if self._cancelled or not self._accepting_input.is_set():
+            return False
+        return self._write_message(text)
+
+    def _close_stdin(self) -> None:
+        self._accepting_input.clear()
+        proc = self._proc
+        if proc is not None and proc.stdin is not None:
+            try:
+                with self._write_lock:
+                    proc.stdin.close()
+            except (OSError, ValueError):
+                pass
 
     def cancel(self) -> None:
+        self._accepting_input.clear()
         self._cancelled = True
         proc = self._proc
         if proc and proc.poll() is None:
@@ -510,6 +1329,7 @@ class ClaudeWorker(threading.Thread):
         try:
             self._do_run()
         finally:
+            self._close_stdin()
             self._on_done()
 
     def _do_run(self) -> None:
@@ -518,9 +1338,24 @@ class ClaudeWorker(threading.Thread):
             self._on_failed("Claude Code not installed. Install from claude.com/claude-code")
             return
 
-        cmd = [binary, "-p", self._prompt, "--output-format", "stream-json", "--verbose"]
+        # Streaming *input* mode: the prompt goes in over stdin as a JSON message
+        # and stdin stays open, so further messages can be pushed into the run
+        # while it is still working. That is what makes steering possible — the
+        # CLI picks the new message up mid-turn and changes course.
+        cmd = [
+            binary,
+            "-p",
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--verbose",
+        ]
         if self._permission_mode:
             cmd.extend(["--permission-mode", self._permission_mode])
+        # Left off entirely when unset, so the CLI's own default applies.
+        if self._model:
+            cmd.extend(["--model", self._model])
+        if self._effort:
+            cmd.extend(["--effort", self._effort])
         if self._session_id:
             cmd.extend(["--resume", self._session_id])
 
@@ -536,15 +1371,22 @@ class ClaudeWorker(threading.Thread):
             self._proc = subprocess.Popen(
                 cmd,
                 cwd=self._cwd,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
+                encoding="utf-8",
                 env=env,
             )
         except OSError as exc:
             self._on_failed(f"Failed to launch Claude Code: {exc}")
             return
+
+        if not self._write_message(self._prompt):
+            self._on_failed("Could not send the prompt to Claude Code")
+            return
+        self._accepting_input.set()
 
         text_parts: list[str] = []
         first_assistant_seen = False
@@ -577,10 +1419,49 @@ class ClaudeWorker(threading.Thread):
                     self._on_started()
                 message = event.get("message") or {}
                 for block in message.get("content") or []:
-                    if isinstance(block, dict) and block.get("type") == "text":
-                        text = block.get("text") or ""
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "text":
+                        # Claude's own words, as it writes them — streamed live to
+                        # the list so the user reads the narration as it happens.
+                        text = (block.get("text") or "").strip()
                         if text:
                             text_parts.append(text)
+                            self._on_activity("assistant", text)
+                    elif btype == "thinking":
+                        # Extended-thinking blocks: Claude reasoning about what to
+                        # do next. Surfaced live so the user hears the plan while
+                        # the work happens, but kept out of `text_parts` — it is
+                        # not part of the answer.
+                        thought = (block.get("thinking") or "").strip()
+                        if thought:
+                            self._on_activity("thinking", thought)
+                    elif btype == "redacted_thinking":
+                        self._on_activity("thinking", "[redacted thinking]")
+                    elif btype == "tool_use":
+                        # The live "what is it doing" signal: announced when the
+                        # tool is called, with its result following separately.
+                        params = block.get("input")
+                        self._on_activity(
+                            "tool",
+                            _tool_use_label(
+                                str(block.get("name") or "tool"),
+                                params if isinstance(params, dict) else {},
+                            ),
+                        )
+
+            elif etype == "user":
+                # Tool results come back as user-role messages. Surface the actual
+                # output (file contents, command output, …) as its own live row.
+                message = event.get("message") or {}
+                for block in message.get("content") or []:
+                    if not isinstance(block, dict):
+                        continue
+                    if block.get("type") == "tool_result":
+                        result = _tool_result_text(block.get("content"))
+                        if result:
+                            self._on_activity("result", result)
 
             elif etype == "result":
                 complete = True
@@ -591,7 +1472,13 @@ class ClaudeWorker(threading.Thread):
                     else:
                         self._on_failed(detail or "Claude Code returned an error")
                     return
+                # In streaming-input mode the process waits for more messages
+                # rather than ending at EOF, so the turn's own result event is
+                # what tells us to stop reading and let it shut down.
+                self._close_stdin()
+                break
 
+        self._close_stdin()
         try:
             self._proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -620,7 +1507,9 @@ class ClaudeWorker(threading.Thread):
             self._on_failed("No response received")
             return
 
-        self._on_complete("".join(text_parts).strip())
+        # Blank line between blocks: a turn now usually has several (the running
+        # narration, then the answer), and they are separate paragraphs.
+        self._on_complete("\n\n".join(text_parts).strip())
 
 
 class ReadView(wx.Dialog):
@@ -660,6 +1549,183 @@ class ReadView(wx.Dialog):
         event.Skip()
 
 
+class ModelDialog(wx.Dialog):
+    """Model picker for /model: one combo box for the model, one for effort.
+
+    Both lists come from the CLI probe that ran just before this opened, so the
+    choices are whatever the installed Claude Code actually accepts. The first
+    entry in each box names what Claude Code is using right now — picking it
+    passes no flag at all, so it keeps that. The model box is editable so a
+    full model ID can be typed; the effort box is a fixed list. Esc cancels.
+    """
+
+    def __init__(
+        self,
+        parent: wx.Window,
+        options: "ModelOptions",
+        selected_model: str,
+        selected_effort: str,
+    ):
+        super().__init__(parent, title="Model")
+
+        current = options.current_model or "unknown"
+        if options.current_effort:
+            current = f"{current}, effort {options.current_effort}"
+        lines = [f"Claude Code reports the current model as: {current}."]
+        if selected_model or selected_effort:
+            lines.append(
+                "This tab overrides that with: "
+                f"model {selected_model or 'unchanged'}, "
+                f"effort {selected_effort or 'unchanged'}."
+            )
+        if options.error:
+            lines.append(options.error)
+        summary = wx.StaticText(self, label="\n".join(lines))
+        summary.Wrap(520)
+
+        # "Leave it alone" is the first entry in both boxes, and it says what
+        # leaving it alone actually means rather than just "(CLI default)".
+        self._model_keep = _keep_choice(options.current_model)
+        self._effort_keep = _keep_choice(options.current_effort)
+
+        model_label = wx.StaticText(self, label="&Model:")
+        self.model_box = wx.ComboBox(
+            self,
+            choices=[self._model_keep, *options.models],
+            style=wx.CB_DROPDOWN,
+        )
+        self.model_box.SetName("Model")
+        self.model_box.SetValue(selected_model or self._model_keep)
+
+        effort_label = wx.StaticText(self, label="&Effort:")
+        self.effort_box = wx.ComboBox(
+            self,
+            choices=[self._effort_keep, *options.efforts],
+            style=wx.CB_DROPDOWN | wx.CB_READONLY,
+        )
+        self.effort_box.SetName("Effort")
+        self.effort_box.SetStringSelection(selected_effort or self._effort_keep)
+
+        grid = wx.FlexGridSizer(2, 2, 8, 8)
+        grid.AddGrowableCol(1, 1)
+        grid.Add(model_label, 0, wx.ALIGN_CENTER_VERTICAL)
+        grid.Add(self.model_box, 1, wx.EXPAND)
+        grid.Add(effort_label, 0, wx.ALIGN_CENTER_VERTICAL)
+        grid.Add(self.effort_box, 1, wx.EXPAND)
+
+        buttons = self.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL)
+
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        sizer.Add(summary, 0, wx.ALL, 12)
+        sizer.Add(grid, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 12)
+        if buttons is not None:
+            sizer.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 12)
+        self.SetSizerAndFit(sizer)
+
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
+        self.model_box.SetFocus()
+
+    def _on_key(self, event: wx.KeyEvent) -> None:
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self.EndModal(wx.ID_CANCEL)
+            return
+        event.Skip()
+
+    def selection(self) -> tuple[str, str]:
+        """(model, effort) — "" for either one left as Claude Code has it."""
+        model = self.model_box.GetValue().strip()
+        effort = self.effort_box.GetValue().strip()
+        return (
+            "" if model in (DEFAULT_CHOICE, self._model_keep) else model,
+            "" if effort in (DEFAULT_CHOICE, self._effort_keep) else effort,
+        )
+
+
+class NewSessionDialog(wx.Dialog):
+    """New Session: a blank folder field, a Browse button, OK and Cancel.
+
+    The field starts empty so a path can simply be typed or pasted; Browse
+    fills it in from a folder picker. OK is refused (with a spoken message)
+    until the field names a real folder, so the dialog never opens a session
+    on a path that does not exist. Esc cancels.
+    """
+
+    def __init__(self, parent: wx.Window, default_dir: Optional[str] = None):
+        super().__init__(parent, title="New Session")
+        self._default_dir = default_dir or os.path.expanduser("~")
+        self.path = ""
+
+        label = wx.StaticText(self, label="&Folder for the new session:")
+        self.folder_box = wx.TextCtrl(self, value="")
+        self.folder_box.SetName("Folder for the new session")
+        self.folder_box.SetMinSize((420, -1))
+        browse_btn = wx.Button(self, label="&Browse…")
+        browse_btn.Bind(wx.EVT_BUTTON, lambda _e: self._browse())
+
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(self.folder_box, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        row.Add(browse_btn, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        buttons = self.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL)
+
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        sizer.Add(label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
+        sizer.Add(row, 0, wx.EXPAND | wx.ALL, 12)
+        if buttons is not None:
+            sizer.Add(buttons, 0, wx.ALIGN_RIGHT | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        self.SetSizerAndFit(sizer)
+
+        # Validate before the dialog closes, so a bad path can be corrected
+        # in place instead of failing after the session is created.
+        self.Bind(wx.EVT_BUTTON, self._on_ok, id=wx.ID_OK)
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
+        self.folder_box.SetFocus()
+
+    def _browse(self) -> None:
+        typed = self.folder_box.GetValue().strip().strip('"')
+        start = typed if typed and os.path.isdir(os.path.expanduser(typed)) else self._default_dir
+        with wx.DirDialog(
+            self,
+            "Choose a folder for the new session",
+            defaultPath=os.path.expanduser(start),
+            style=wx.DD_DEFAULT_STYLE,
+        ) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            path = dlg.GetPath()
+        self.folder_box.SetValue(path)
+        self.folder_box.SetInsertionPointEnd()
+        self.folder_box.SetFocus()
+        announce(f"Folder set to {path}")
+
+    def _on_ok(self, event: wx.CommandEvent) -> None:
+        # Quotes are stripped because a path copied from Explorer often has them.
+        typed = self.folder_box.GetValue().strip().strip('"')
+        if not typed:
+            self._reject("Type a folder path, or use the Browse button.")
+            return
+        path = os.path.abspath(os.path.expanduser(os.path.expandvars(typed)))
+        if not os.path.isdir(path):
+            self._reject(f"That folder does not exist:\n{path}")
+            return
+        self.path = path
+        event.Skip()
+
+    def _reject(self, message: str) -> None:
+        announce(message)
+        with wx.MessageDialog(
+            self, message, "New Session", style=wx.OK | wx.ICON_WARNING
+        ) as warn:
+            warn.ShowModal()
+        self.folder_box.SetFocus()
+
+    def _on_key(self, event: wx.KeyEvent) -> None:
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self.EndModal(wx.ID_CANCEL)
+            return
+        event.Skip()
+
+
 class SessionPanel(wx.Panel):
     """One conversation tab — owns its session_id, rows, and worker.
 
@@ -691,9 +1757,19 @@ class SessionPanel(wx.Panel):
         self._displayed: List[Row] = []  # rows currently shown (after search)
         self._search_term = ""
         self._response_count = 0
+        # Response number of the turn currently streaming in (None between turns).
+        self._stream_response: Optional[int] = None
         self._session_id: Optional[str] = None
         self._worker: Optional[ClaudeWorker] = None
-        self.mode = "default"
+        # Starts at your remembered choice, or Claude Code's own configured
+        # default mode for this directory.
+        self.mode = _default_permission_mode(cwd)
+        # Empty means "don't pass the flag" — the CLI picks its own default.
+        self.model = ""
+        self.effort = ""
+        # What the CLI last reported it is using, for when we pass no flag.
+        self._cli_model = ""
+        self._cli_effort = ""
         self._attachments: List[str] = []
 
         cwd_label = wx.StaticText(self, label=f"Working directory: {cwd}")
@@ -705,6 +1781,19 @@ class SessionPanel(wx.Panel):
         self.responses.Bind(wx.EVT_LISTBOX_DCLICK, self._on_list_activate)
         self.responses.Bind(wx.EVT_KEY_DOWN, self._on_list_key)
         self.responses.Bind(wx.EVT_CONTEXT_MENU, lambda _e: self._show_row_menu())
+
+        # Same rows, one per line, in a read-only edit field — NVDA (and any
+        # screen reader) can then browse them with its own review/say-all
+        # commands, select across rows, and copy with Ctrl+C. Options decides
+        # which of the two controls is shown; only the visible one is filled.
+        self.responses_text = wx.TextCtrl(
+            self,
+            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP | wx.TE_RICH2,
+        )
+        self.responses_text.SetName("Responses")
+        self.responses_text.Bind(wx.EVT_KEY_DOWN, self._on_list_key)
+        self.responses_text.Bind(wx.EVT_CONTEXT_MENU, lambda _e: self._show_row_menu())
+        self.responses_text.Bind(wx.EVT_SET_FOCUS, self._on_text_view_focus)
 
         prompt_label = wx.StaticText(self, label="Prompt:")
         self.prompt = wx.TextCtrl(self, style=wx.TE_MULTILINE | wx.TE_PROCESS_ENTER)
@@ -723,6 +1812,15 @@ class SessionPanel(wx.Panel):
         self.send_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_send())
         self.send_btn.Bind(wx.EVT_KEY_DOWN, self._on_send_key)
 
+        # Steer sits right after Send in the tab order, so during a run you can
+        # type a correction, press Tab once, and press it. Enabled only while a
+        # run is actually listening.
+        self.steer_btn = wx.Button(self, label="Steer")
+        self.steer_btn.SetName("Steer the running task")
+        self.steer_btn.SetToolTip("Send this message into the task that is already running")
+        self.steer_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_steer())
+        self.steer_btn.Disable()
+
         self.attach_btn = wx.Button(self, label="Attach")
         self.attach_btn.SetName("Attach files")
         self.attach_btn.Bind(wx.EVT_BUTTON, lambda _e: self.attach_files())
@@ -739,7 +1837,8 @@ class SessionPanel(wx.Panel):
         self.mode_picker.Bind(wx.EVT_SET_FOCUS, self._on_mode_picker_focus)
 
         bottom_row = wx.BoxSizer(wx.HORIZONTAL)
-        bottom_row.Add(self.send_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 12)
+        bottom_row.Add(self.send_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        bottom_row.Add(self.steer_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 12)
         bottom_row.Add(self.attach_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         bottom_row.Add(self.slash_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
         bottom_row.Add(mode_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
@@ -749,22 +1848,82 @@ class SessionPanel(wx.Panel):
         sizer.Add(cwd_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
         sizer.Add(responses_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
         sizer.Add(self.responses, 1, wx.EXPAND | wx.ALL, 6)
+        sizer.Add(self.responses_text, 1, wx.EXPAND | wx.ALL, 6)
         sizer.Add(prompt_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
         sizer.Add(self.prompt, 0, wx.EXPAND | wx.ALL, 6)
         sizer.Add(bottom_row, 0, wx.ALL, 6)
         self.SetSizer(sizer)
+        self.apply_view_mode()
+
+    # ----- Responses view (list box or read-only edit field) -----
+    def apply_view_mode(self) -> None:
+        """Show whichever responses control Options currently asks for.
+
+        Keeps the row the user was on, so flipping the setting mid-read does not
+        lose their place, and hands focus to the new control if the old one had
+        it.
+        """
+        was_on = self._selected_row()
+        had_focus = self._responses_ctrl().HasFocus()
+        text_mode = SETTINGS.text_view
+        sizer = self.GetSizer()
+        sizer.Show(self.responses, not text_mode)
+        sizer.Show(self.responses_text, text_mode)
+        self.Layout()
+        self._refresh_list()
+        if was_on == wx.NOT_FOUND:
+            return
+        if had_focus:
+            self._focus_row(was_on)
+        else:
+            self._select_row(was_on)
+
+    def _responses_ctrl(self) -> wx.Window:
+        return self.responses_text if SETTINGS.text_view else self.responses
+
+    def _row_count(self) -> int:
+        return len(self._displayed)
+
+    def _selected_row(self) -> int:
+        """Index into ``self._displayed`` of the row the user is on."""
+        if not self._displayed:
+            return wx.NOT_FOUND
+        if SETTINGS.text_view:
+            ok, _col, line = self.responses_text.PositionToXY(
+                self.responses_text.GetInsertionPoint()
+            )
+            if not ok or not (0 <= line < len(self._displayed)):
+                return wx.NOT_FOUND
+            return line
+        sel = self.responses.GetSelection()
+        return sel if 0 <= sel < len(self._displayed) else wx.NOT_FOUND
+
+    def _select_row(self, index: int) -> None:
+        """Move to a row without stealing focus."""
+        count = self._row_count()
+        if count == 0:
+            return
+        index = max(0, min(index, count - 1))
+        if SETTINGS.text_view:
+            self.responses_text.SetInsertionPoint(
+                self.responses_text.XYToPosition(0, index)
+            )
+        else:
+            self.responses.SetSelection(index)
 
     # ----- Focus helpers -----
     def focus_prompt(self) -> None:
         self.prompt.SetFocus()
 
     def _focus_row(self, index: int) -> None:
-        count = self.responses.GetCount()
-        if count == 0:
+        if self._row_count() == 0:
             return
-        index = max(0, min(index, count - 1))
-        self.responses.SetSelection(index)
-        self.responses.SetFocus()
+        self._select_row(index)
+        self._responses_ctrl().SetFocus()
+
+    def _on_text_view_focus(self, event: wx.FocusEvent) -> None:
+        event.Skip()
+        wx.CallAfter(announce, "Responses, read only edit")
 
     # ----- Permission mode -----
     def _set_mode(self, value: str, speak: bool = True) -> None:
@@ -772,6 +1931,8 @@ class SessionPanel(wx.Panel):
             return
         self.mode = value
         self.mode_picker.SetSelection(_MODE_VALUES.index(value))
+        # Remembered globally, so new tabs and the next launch start here.
+        _remember_permission_mode(value)
         if speak:
             self._announce(_MODE_DESCRIPTIONS[value])
 
@@ -782,6 +1943,75 @@ class SessionPanel(wx.Panel):
         event.Skip()
         label = _MODE_LABELS[_MODE_VALUES.index(self.mode)]
         wx.CallAfter(announce, f"Permission mode: {label}")
+
+    # ----- Model and effort -----
+    def _model_summary(self) -> str:
+        """What the next message will run as: this tab's override where it has
+        one, otherwise whatever Claude Code last told us it is using."""
+        model = self.model or self._cli_model or "CLI default"
+        effort = self.effort or self._cli_effort or "CLI default"
+        return f"model {model}, effort {effort}"
+
+    def warm_model_probe(self) -> None:
+        """Ask the CLI about models in the background, so /model opens fast.
+
+        The answer also tells us which model is in use, which is what the
+        status line reports whenever this tab passes no --model flag.
+        """
+
+        def work() -> None:
+            options = probe_model_options(self.cwd, PROBE_TTL_SECONDS)
+            wx.CallAfter(self._remember_cli_model, options)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _remember_cli_model(self, options: "ModelOptions") -> None:
+        if not self:  # tab closed while the probe was running
+            return
+        self._cli_model = options.current_model
+        self._cli_effort = options.current_effort
+
+    def open_model_dialog(self) -> None:
+        """/model — offer the two combo boxes, filled from the CLI.
+
+        A recent probe opens the dialog immediately; only a cold cache waits on
+        the CLI, and that wait is announced so nothing looks frozen. Either way
+        a background refresh runs, so the next open is both fast and current.
+        """
+        cached = cached_model_options(self.cwd, PROBE_TTL_SECONDS)
+        if cached is not None:
+            self.warm_model_probe()
+            self._show_model_dialog(cached)
+            return
+
+        self._announce("Reading the model list from Claude Code…")
+
+        def work() -> None:
+            options = probe_model_options(self.cwd)
+            wx.CallAfter(self._show_model_dialog, options)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_model_dialog(self, options: "ModelOptions") -> None:
+        if not self:  # tab closed while the probe was running
+            return
+        self._remember_cli_model(options)
+        dlg = ModelDialog(self, options, self.model, self.effort)
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                self._announce(f"Model unchanged. Still using {self._model_summary()}.")
+                return
+            model, effort = dlg.selection()
+        finally:
+            dlg.Destroy()
+        self.set_model(model, effort)
+
+    def set_model(self, model: str, effort: str = "") -> None:
+        """Apply the model / effort to every message sent from here on."""
+        self.model = model
+        self.effort = effort
+        self._announce(f"Using {self._model_summary()} from your next message.")
+        self.prompt.SetFocus()
 
     def cycle_mode(self) -> None:
         """Quick-cycle the everyday subset (default → accept edits → plan)."""
@@ -925,8 +2155,8 @@ class SessionPanel(wx.Panel):
             # so ordinary multi-line cursor movement still works.
             ip = self.prompt.GetInsertionPoint()
             on_first_line = "\n" not in self.prompt.GetRange(0, ip)
-            if on_first_line and self.responses.GetCount() > 0:
-                self._focus_row(self.responses.GetCount() - 1)
+            if on_first_line and self._row_count() > 0:
+                self._focus_row(self._row_count() - 1)
                 return
         if key == ord("V") and (event.CmdDown() or event.ControlDown()) and not event.AltDown():
             # Paste of a file or image becomes an attachment; plain text pastes
@@ -962,8 +2192,20 @@ class SessionPanel(wx.Panel):
             self._rows = []
             self._displayed = []
             self._response_count = 0
+            self._stream_response = None
             self._refresh_list()
             self._announce("Conversation cleared")
+            return
+        # "/model" opens the picker; "/model <name>" sets it straight away.
+        if low == "/model" or low.startswith("/model "):
+            self.prompt.SetValue("")
+            argument = raw[6:].strip()
+            if argument:
+                parts = argument.split()
+                effort = parts[1] if len(parts) > 1 else self.effort
+                self.set_model(parts[0], effort)
+            else:
+                self.open_model_dialog()
             return
         if low == "/exit":
             self.prompt.SetValue("")
@@ -973,7 +2215,9 @@ class SessionPanel(wx.Panel):
             return
 
         if self._worker is not None and self._worker.is_alive():
-            self._set_status("Error: A request is already in progress")
+            # A run is already going, so Enter steers it rather than failing —
+            # same thing the Steer button does.
+            self._on_steer()
             return
 
         prompt = self.prompt.GetValue().strip()
@@ -983,6 +2227,7 @@ class SessionPanel(wx.Panel):
 
         send_text = self._build_send_text(prompt)
         self._turns.append(Turn(prompt=prompt))
+        self._add_your_message(send_text)
         self.prompt.SetValue("")
         self._attachments = []
 
@@ -998,13 +2243,58 @@ class SessionPanel(wx.Panel):
             self._session_id,
             self.cwd,
             self.mode,
+            model=self.model,
+            effort=self.effort,
             on_session=lambda sid: wx.CallAfter(self._on_session_started, sid),
             on_started=lambda: wx.CallAfter(self._set_status, "Receiving response..."),
+            on_activity=lambda kind, text: wx.CallAfter(self._on_activity, kind, text),
             on_complete=lambda txt: wx.CallAfter(self._on_response_complete, txt),
             on_failed=lambda msg: wx.CallAfter(self._on_failed, msg),
             on_done=lambda: wx.CallAfter(self._on_worker_finished),
         )
         self._worker.start()
+        self.steer_btn.Enable()
+
+    def _add_your_message(self, text: str, steering: bool = False) -> None:
+        """Put the user's own message in the list, ahead of the answer to it.
+
+        Carries the number of the response it belongs to, so both group together
+        for jump-to-response and copy-whole-response. Skipped in classic view,
+        where nothing is shown until the response is finished.
+        """
+        if not SETTINGS.live_rows:
+            return
+        n = self._stream_response or self._response_count + 1
+        prefix = "You, steering:" if steering else "You:"
+        self._rows.append(
+            Row(
+                kind="you",
+                label=f"{prefix} {' '.join(text.split())}",
+                payload=text,
+                response_number=n,
+            )
+        )
+        self._refresh_list()
+
+    def _on_steer(self) -> None:
+        """Send what is typed into the run that is already going."""
+        worker = self._worker
+        text = self.prompt.GetValue().strip()
+        if worker is None or not worker.is_alive():
+            self._set_status("Error: Nothing is running to steer")
+            return
+        if not text:
+            self._set_status("Error: Type a message first, then steer")
+            return
+        if not worker.steer(text):
+            # The turn finished between typing and pressing. Leave the text in
+            # place so it can just be sent as the next prompt.
+            self._set_status("Error: The run already finished. Press Send to ask it now.")
+            return
+        self.prompt.SetValue("")
+        self._earcons.play_send()
+        self._add_your_message(text, steering=True)
+        self._announce(f"Steered: {text}")
 
     def _build_send_text(self, prompt: str) -> str:
         """Combine the typed prompt with any attached file paths so Claude
@@ -1019,23 +2309,121 @@ class SessionPanel(wx.Panel):
         if not self._session_id:
             self._session_id = session_id
 
+    def _begin_stream_response(self) -> int:
+        """Open a new response (header row) the first time a turn produces output.
+
+        Returns the response number so the streamed rows group under it.
+        """
+        if self._stream_response is None:
+            self._response_count += 1
+            self._stream_response = self._response_count
+            self._rows.append(
+                Row(
+                    kind="header",
+                    label=f"Response {self._response_count}",
+                    payload="",
+                    response_number=self._response_count,
+                )
+            )
+        return self._stream_response
+
+    def _on_activity(self, kind: str, text: str) -> None:
+        """Stream real content into the list as it arrives during a turn.
+
+        ``kind == "assistant"`` is Claude's own narration/answer text (segmented
+        into prose and code rows). ``kind == "thinking"`` is its reasoning about
+        what to do next. ``kind == "tool"`` is an action line for a tool it just
+        invoked. ``kind == "result"`` is that tool's actual output (file
+        contents, command output), shown as one row whose payload is the full
+        result.
+
+        Prose, thinking, and tool steps are spoken as they arrive so the user
+        follows the work by ear; a tool result only speaks its short preview
+        line, since results run to hundreds of lines.
+
+        With live activity switched off in Options, none of this happens and the
+        whole response lands at the end instead.
+        """
+        if not SETTINGS.live_rows:
+            return
+        n = self._begin_stream_response()
+        if kind == "result":
+            self._rows.append(
+                Row(kind="result", label=_result_label(text), payload=text, response_number=n)
+            )
+            self._say(_result_label(text))
+        elif kind == "tool":
+            self._rows.append(
+                Row(kind="tool", label=text, payload=text, response_number=n)
+            )
+            self._say(text)
+        elif kind == "thinking":
+            flat = " ".join(text.split())
+            self._rows.append(
+                Row(kind="thinking", label=f"Thinking: {flat}", payload=text, response_number=n)
+            )
+            self._say(f"Thinking. {flat}")
+        else:
+            # Reuse the Markdown segmenter; drop its header (index 0) since this
+            # turn already has one. The first row of each incoming message is
+            # marked "Claude:" so its running commentary is obviously Claude
+            # speaking, the way "You:" marks your own messages.
+            segments = parse_response(text, n)[1:]
+            for i, row in enumerate(segments):
+                if i == 0 and row.kind != "code":
+                    row.label = f"Claude: {row.label}"
+                self._rows.append(row)
+            self._say(f"Claude. {' '.join(text.split())}")
+        self._refresh_list()
+
+    def _say(self, text: str) -> None:
+        """Speak live activity, and mirror a short form to the status bar.
+
+        Only the visible tab narrates — a background session talking over the
+        one being read would be unusable.
+        """
+        self._set_status(text[:99] + "…" if len(text) > 100 else text)
+        if not SETTINGS.speak_live:
+            return
+        notebook = self.GetParent()
+        if isinstance(notebook, wx.Notebook) and notebook.GetCurrentPage() is not self:
+            return
+        announce(text)
+
     def _on_response_complete(self, text: str) -> None:
         # Stop the in-progress loop and play the "received" cue.
         self._earcons.play_received()
         if self._turns:
             self._turns[-1].response = text
-        self._response_count += 1
-        new_rows = parse_response(text, self._response_count)
-        self._rows.extend(new_rows)
+        if self._stream_response is None:
+            # Classic view, or no streamed output arrived — parse the final text
+            # into a fresh response so nothing is lost.
+            self._response_count += 1
+            new_rows = parse_response(text, self._response_count)
+            self._rows.extend(new_rows)
+            self._stream_response = None
+            self._refresh_list()
+            self._set_status(
+                f"Response {self._response_count} received, {len(new_rows) - 1} segments"
+            )
+            return
+        else:
+            # Fill the header payload so 'copy whole response' yields Claude's
+            # full answer text (the streamed rows are already in the list).
+            for row in self._rows:
+                if row.response_number == self._stream_response and row.kind == "header":
+                    row.payload = _strip_noise(text)
+                    break
+        n = self._response_count
+        self._stream_response = None
         self._refresh_list()
-        # Announce the new response and leave a selection on its header so the
-        # user can arrow straight into it from the prompt.
-        self._set_status(f"Response {self._response_count} received, {len(new_rows) - 1} segments")
+        self._set_status(f"Response {n} received")
 
     def _on_failed(self, message: str) -> None:
         self._earcons.stop_progress()
         if self._turns and not self._turns[-1].response:
             self._turns.pop()
+        self._stream_response = None
         self._set_status(f"Error: {message}")
 
     def _on_worker_finished(self) -> None:
@@ -1043,6 +2431,8 @@ class SessionPanel(wx.Panel):
         self._earcons.stop_progress()
         if self.send_btn:
             self.send_btn.Enable()
+        if self.steer_btn:
+            self.steer_btn.Disable()
         self._worker = None
 
     # ----- List + find -----
@@ -1055,7 +2445,16 @@ class SessionPanel(wx.Panel):
                 continue
             labels.append(row.label)
             self._displayed.append(row)
-        self.responses.Set(labels)
+        if SETTINGS.text_view:
+            # One row per line, so a line number is a row number. Labels are
+            # already flattened, but a stray newline would break that mapping.
+            text = "\n".join(" ".join(label.split()) for label in labels)
+            keep = self._selected_row()
+            self.responses_text.ChangeValue(text)
+            if keep != wx.NOT_FOUND:
+                self._select_row(keep)
+        else:
+            self.responses.Set(labels)
 
     def open_find(self) -> None:
         """Find-in-responses popup (File menu / Cmd-Ctrl+F). Blank clears it."""
@@ -1073,14 +2472,16 @@ class SessionPanel(wx.Panel):
             self._set_status(
                 f"Showing {len(self._displayed)} of {len(self._rows)} rows for '{self._search_term}'"
             )
-            if self.responses.GetCount() > 0:
+            if self._row_count() > 0:
                 self._focus_row(0)
         else:
             self._set_status("Search cleared")
 
     def _on_list_key(self, event: wx.KeyEvent) -> None:
+        """Row keys for both responses controls — the list box and the
+        read-only edit field, where a line is a row."""
         key = event.GetKeyCode()
-        sel = self.responses.GetSelection()
+        sel = self._selected_row()
 
         if key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
             if sel != wx.NOT_FOUND:
@@ -1097,7 +2498,7 @@ class SessionPanel(wx.Panel):
                     self._jump_to_next_response(sel)
                 return
             # Down off the newest (last) row returns to the prompt box.
-            if sel != wx.NOT_FOUND and sel == self.responses.GetCount() - 1:
+            if sel != wx.NOT_FOUND and sel == self._row_count() - 1:
                 self.prompt.SetFocus()
                 return
             event.Skip()
@@ -1165,13 +2566,22 @@ class SessionPanel(wx.Panel):
             return f"Copied {n} {unit} of code"
         if row.kind == "header":
             return f"Copied response {row.response_number}"
-        names = {"heading": "heading", "list": "list", "quote": "quote"}
+        if row.kind == "you":
+            return "Copied your message"
+        names = {
+            "heading": "heading",
+            "list": "list",
+            "quote": "quote",
+            "result": "result",
+            "thinking": "thinking",
+            "tool": "tool step",
+        }
         return f"Copied {names.get(row.kind, 'paragraph')}"
 
     # ----- Per-row actions menu -----
     def _show_row_menu(self) -> None:
         """Arrowable actions for the focused row (Menu key / context gesture)."""
-        sel = self.responses.GetSelection()
+        sel = self._selected_row()
         if not (0 <= sel < len(self._displayed)):
             return
         row = self._displayed[sel]
@@ -1183,7 +2593,9 @@ class SessionPanel(wx.Panel):
         self.Bind(wx.EVT_MENU, lambda _e, r=row: self._action_insert(r), insert_item)
         copy_item = menu.Append(wx.ID_ANY, "Copy whole response")
         self.Bind(wx.EVT_MENU, lambda _e, r=row: self._action_copy_response(r), copy_item)
-        self.responses.PopupMenu(menu)
+        copy_all_item = menu.Append(wx.ID_ANY, "Copy whole conversation")
+        self.Bind(wx.EVT_MENU, lambda _e: self._action_copy_conversation(), copy_all_item)
+        self._responses_ctrl().PopupMenu(menu)
         menu.Destroy()
 
     def _action_save_code(self, row: Row) -> None:
@@ -1222,6 +2634,18 @@ class SessionPanel(wx.Panel):
             return
         self._announce(f"Copied whole response {row.response_number}")
 
+    def _action_copy_conversation(self) -> None:
+        """Every row in the list, first to last, on the clipboard."""
+        if not self._rows:
+            self._set_status("Error: Nothing to copy yet")
+            return
+        text = reassemble_all(self._rows)
+        if not _copy_to_clipboard(text):
+            self._set_status("Error: Could not access clipboard")
+            return
+        n = len(self._rows)
+        self._announce(f"Copied whole conversation, {n} {'row' if n == 1 else 'rows'}")
+
     # ----- Response navigation -----
     def jump_to_latest_response(self) -> None:
         """Cycle through response headers on each Cmd+R press.
@@ -1234,7 +2658,7 @@ class SessionPanel(wx.Panel):
         headers = [i for i, r in enumerate(self._displayed) if r.kind == "header"]
         if not headers:
             return
-        cur = self.responses.GetSelection()
+        cur = self._selected_row()
         # Find which header slot we're currently on (if any)
         if cur in headers:
             pos = headers.index(cur)
@@ -1345,13 +2769,35 @@ class SetupWizard(wx.Dialog):
         self._cli_status.Wrap(520)
         self._cli_detail = wx.StaticText(p, label="")
         self._cli_detail.Wrap(520)
+
+        self._cli_install_btn = wx.Button(p, label="Install Claude Code")
+        self._cli_install_btn.Bind(wx.EVT_BUTTON, lambda _e: self._install_cli())
+        self._cli_install_btn.Hide()
+        self._cli_path_btn = wx.Button(p, label="Add to PATH")
+        self._cli_path_btn.Bind(wx.EVT_BUTTON, lambda _e: self._repair_path())
+        self._cli_path_btn.Hide()
         self._cli_check_btn = wx.Button(p, label="Check Again")
         self._cli_check_btn.Bind(wx.EVT_BUTTON, lambda _e: self._check_cli())
         self._cli_check_btn.Hide()
+
+        # Read-only multiline field rather than a label: NVDA can review the
+        # installer's output line by line, and it stays reachable by Tab.
+        self._cli_log = wx.TextCtrl(
+            p, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP,
+        )
+        self._cli_log.SetName("Installer output")
+        self._cli_log.Hide()
+
+        btns = wx.BoxSizer(wx.HORIZONTAL)
+        btns.Add(self._cli_install_btn, 0, wx.RIGHT, 8)
+        btns.Add(self._cli_path_btn, 0, wx.RIGHT, 8)
+        btns.Add(self._cli_check_btn, 0)
+
         s = wx.BoxSizer(wx.VERTICAL)
         s.Add(self._cli_status, 0, wx.ALL, 8)
         s.Add(self._cli_detail, 0, wx.LEFT | wx.BOTTOM, 8)
-        s.Add(self._cli_check_btn, 0, wx.LEFT, 8)
+        s.Add(btns, 0, wx.LEFT | wx.BOTTOM, 8)
+        s.Add(self._cli_log, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         p.SetSizer(s)
         return p
 
@@ -1385,7 +2831,7 @@ class SetupWizard(wx.Dialog):
         intro = wx.StaticText(p, label=(
             "Optionally choose the folder that contains all your projects "
             "(for example your 'development' or 'repos' folder). "
-            "The app will list its subfolders when you open a new session.\n\n"
+            "New Session starts its Browse button there.\n\n"
             "You can skip this and set it later from the File menu."
         ))
         intro.Wrap(520)
@@ -1406,7 +2852,8 @@ class SetupWizard(wx.Dialog):
             "Type in the Prompt field and press Enter to send.\n"
             "Press Cmd+R to jump to the latest response.\n"
             "Press Cmd+/ to pick a slash command.\n"
-            "Press Cmd+Shift+M to cycle permission modes.\n\n"
+            "Press Cmd+Shift+M to cycle permission modes.\n"
+            "Type /model to choose the model and effort level.\n\n"
             "Click Finish to open the app."
         ))
         t.Wrap(520)
@@ -1452,25 +2899,148 @@ class SetupWizard(wx.Dialog):
 
     def _check_cli(self) -> None:
         self._claude_path = _find_claude()
+        windows = platform.system() == "Windows"
+        # Spoken after the status line — the labels are long, and what the user
+        # needs to hear is which button to Tab to.
+        hint = ""
+
         if self._claude_path:
+            folder = Path(self._claude_path).parent
+            on_path = _is_on_persistent_path(folder)
             self._cli_status.SetLabel("Claude Code found:")
-            self._cli_detail.SetLabel(self._claude_path)
+            if on_path:
+                self._cli_detail.SetLabel(self._claude_path)
+                self._cli_path_btn.Hide()
+            else:
+                # Reachable from this app but not from a terminal — worth
+                # fixing, since /login and everything else assume a shell.
+                self._cli_detail.SetLabel(
+                    f"{self._claude_path}\n\n"
+                    f"{folder} is not on your PATH, so typing 'claude' in "
+                    f"{_path_shells()} will not work. "
+                    "Click Add to PATH to fix that."
+                )
+                self._cli_path_btn.Show()
+                hint = (
+                    f"But {folder} is not on your PATH, so 'claude' will not "
+                    "work in a terminal. Tab to the Add to PATH button to fix it."
+                )
+            self._cli_install_btn.Hide()
             self._cli_check_btn.Hide()
             self._next_btn.Enable(True)
+        elif _install_argv() is not None:
+            flavour = "native Windows version" if windows else "native version"
+            self._cli_status.SetLabel(
+                "Claude Code is not installed on this computer."
+            )
+            self._cli_detail.SetLabel(
+                "Claude Code Reader needs it. Click Install Claude Code and it "
+                f"will be installed for you — the {flavour}, no administrator "
+                "rights and no Node.js needed. It is put on your PATH so "
+                f"'claude' also works in {_path_shells()}.\n\n"
+                "You can also install it yourself from claude.com/claude-code "
+                "and click Check Again."
+            )
+            self._cli_install_btn.Show()
+            self._cli_path_btn.Hide()
+            self._cli_check_btn.Show()
+            self._next_btn.Enable(False)
+            hint = (
+                "Tab to the Install Claude Code button to install it now. "
+                "It needs no administrator rights and is put on your PATH."
+            )
         else:
+            # No PowerShell, or no curl — nothing to drive an install with.
+            command = (
+                f"irm {WINDOWS_INSTALL_PS1_URL} | iex" if windows
+                else f"curl -fsSL {POSIX_INSTALL_SH_URL} | bash"
+            )
             self._cli_status.SetLabel(
                 "Claude Code CLI was not found on this computer."
             )
             self._cli_detail.SetLabel(
-                "Install it from claude.ai/claude-code (takes about a minute in your "
-                "terminal), then click Check Again."
+                f"{_missing_prereq_message()}\n\n"
+                f"Install Claude Code by running this in a terminal:\n\n"
+                f"{command}\n\n"
+                "then click Check Again."
             )
-            self._cli_detail.Wrap(520)
+            self._cli_install_btn.Hide()
+            self._cli_path_btn.Hide()
             self._cli_check_btn.Show()
             self._next_btn.Enable(False)
+
+        self._cli_detail.Wrap(520)
         self._pages[1].Layout()
         self.Layout()
-        announce(self._cli_status.GetLabel())
+        announce(" ".join(filter(None, (self._cli_status.GetLabel(), hint))))
+
+    def _cli_log_line(self, text: str) -> None:
+        """Append a line of installer output and speak it."""
+        if not self._cli_log.IsShown():
+            self._cli_log.Show()
+            self._pages[1].Layout()
+        self._cli_log.AppendText(text + "\n")
+        announce(text)
+
+    def _repair_path(self) -> None:
+        if not self._claude_path:
+            return
+        folder = Path(self._claude_path).parent
+        try:
+            changed = ensure_on_path(folder)
+        except OSError as exc:
+            self._cli_log_line(f"Could not update your PATH: {exc}")
+            return
+        self._cli_log_line(
+            f"Added {folder} to {changed}. Open a new terminal window to use it."
+            if changed else
+            f"{folder} was already on your PATH."
+        )
+        self._cli_path_btn.Hide()
+        self._check_cli()
+
+    # ---- Installing the CLI (Windows) ----
+
+    def _install_cli(self) -> None:
+        self._cli_install_btn.Disable()
+        self._cli_check_btn.Disable()
+        self._back_btn.Disable()
+        self._next_btn.Disable()
+        self._cli_status.SetLabel("Installing Claude Code…")
+        self._cli_log.Show()
+        self._cli_log.SetValue("")
+        self._pages[1].Layout()
+        self.Layout()
+        announce("Installing Claude Code. This usually takes under a minute.")
+        threading.Thread(target=self._run_install, daemon=True).start()
+
+    def _run_install(self) -> None:
+        def log(text: str) -> None:
+            wx.CallAfter(self._cli_log_line, text)
+
+        try:
+            binary = install_claude(log)
+        except Exception as exc:  # never leave the wizard wedged on a crash
+            log(f"The install failed: {exc}")
+            binary = None
+        wx.CallAfter(self._on_install_done, binary)
+
+    def _on_install_done(self, binary: Optional[str]) -> None:
+        self._cli_install_btn.Enable()
+        self._cli_check_btn.Enable()
+        self._back_btn.Enable(self._step > 0)
+        self._next_btn.Enable(True)
+        if binary:
+            self._claude_path = binary
+            announce("Claude Code installed.")
+        else:
+            self._cli_status.SetLabel("The install did not complete.")
+            announce(
+                "The install did not complete. Read the installer output, or "
+                "install Claude Code yourself from claude.com/claude-code and "
+                "click Check Again."
+            )
+        self._check_cli()
 
     # ---- Sign-in step ----
 
@@ -1560,7 +3130,7 @@ class MainFrame(wx.Frame):
         self.earcons = Earcons(os.path.join(_resource_dir(), "EarCons"))
 
         # Remembered "Projects folder" — the parent folder that holds the
-        # user's project directories. New Session lists its subfolders.
+        # user's project directories. New Session browses from there.
         cfg = _load_config()
         pf = cfg.get("projects_folder")
         self._projects_folder: Optional[str] = pf if pf and os.path.isdir(pf) else None
@@ -1569,10 +3139,7 @@ class MainFrame(wx.Frame):
         menubar = wx.MenuBar()
         file_menu = wx.Menu()
         new_item = file_menu.Append(
-            wx.ID_NEW, "&New Session…\tCtrl+T", "Pick a project from your Projects folder"
-        )
-        other_item = file_menu.Append(
-            wx.ID_ANY, "Open Other &Folder…\tCtrl+Shift+T", "Open a session in any folder you browse to"
+            wx.ID_NEW, "&New Session…\tCtrl+T", "Type or browse to a folder and open a session in it"
         )
         set_pf_item = file_menu.Append(
             wx.ID_ANY, "Set &Projects Folder…", "Choose the folder that contains your projects"
@@ -1586,9 +3153,43 @@ class MainFrame(wx.Frame):
         file_menu.AppendSeparator()
         quit_item = file_menu.Append(wx.ID_EXIT, "&Quit\tCtrl+Q")
         menubar.Append(file_menu, "&File")
+
+        # ----- Options: how much of a run is narrated -----
+        options_menu = wx.Menu()
+        self._rows_item = options_menu.AppendCheckItem(
+            wx.ID_ANY,
+            "Show &live activity in the list",
+            "Add rows for your message, thinking, tool steps and results while a run is working",
+        )
+        self._speak_item = options_menu.AppendCheckItem(
+            wx.ID_ANY,
+            "&Speak activity aloud",
+            "Read each activity row out as it arrives",
+        )
+        options_menu.AppendSeparator()
+        self._text_view_item = options_menu.AppendCheckItem(
+            wx.ID_ANY,
+            "Responses as a read-o&nly text field",
+            "Show the responses as a read-only edit field, one row per line, "
+            "so NVDA can review and select across them",
+        )
+        options_menu.AppendSeparator()
+        classic_item = options_menu.Append(
+            wx.ID_ANY,
+            "&Classic view (quiet until the answer)",
+            "Turn both off: nothing appears or is spoken until the whole response is ready",
+        )
+        self._rows_item.Check(SETTINGS.live_rows)
+        self._speak_item.Check(SETTINGS.speak_live)
+        self._text_view_item.Check(SETTINGS.text_view)
+        menubar.Append(options_menu, "&Options")
+
         self.SetMenuBar(menubar)
-        self.Bind(wx.EVT_MENU, lambda _e: self._new_session_from_project(), new_item)
-        self.Bind(wx.EVT_MENU, lambda _e: self._open_other_folder(), other_item)
+        self.Bind(wx.EVT_MENU, lambda _e: self._toggle_live_rows(), self._rows_item)
+        self.Bind(wx.EVT_MENU, lambda _e: self._toggle_speak_live(), self._speak_item)
+        self.Bind(wx.EVT_MENU, lambda _e: self._toggle_text_view(), self._text_view_item)
+        self.Bind(wx.EVT_MENU, lambda _e: self._use_classic_view(), classic_item)
+        self.Bind(wx.EVT_MENU, lambda _e: self._new_session(), new_item)
         self.Bind(wx.EVT_MENU, lambda _e: self._set_projects_folder(), set_pf_item)
         self.Bind(wx.EVT_MENU, lambda _e: self._find_active(), find_item)
         self.Bind(wx.EVT_MENU, lambda _e: self._close_current_session(), close_item)
@@ -1671,6 +3272,9 @@ class MainFrame(wx.Frame):
         )
         self.notebook.AddPage(panel, _short_label(cwd), select=True)
         self._refresh_picker()
+        # Ask the CLI about models now, in the background, so the first /model
+        # in this tab opens without a wait.
+        panel.warm_model_probe()
         if initial_prompt:
             panel.prompt.SetValue(initial_prompt)
             # Defer so the page is shown before the request fires.
@@ -1703,6 +3307,48 @@ class MainFrame(wx.Frame):
         event.Skip()
         wx.CallAfter(announce, "Session picker, pop up button")
 
+    # ----- Options menu -----
+    def _toggle_live_rows(self) -> None:
+        SETTINGS.live_rows = self._rows_item.IsChecked()
+        SETTINGS.save()
+        state = "on" if SETTINGS.live_rows else "off"
+        self._announce_setting(f"Live activity in the list {state}")
+
+    def _toggle_speak_live(self) -> None:
+        SETTINGS.speak_live = self._speak_item.IsChecked()
+        SETTINGS.save()
+        state = "on" if SETTINGS.speak_live else "off"
+        self._announce_setting(f"Speaking activity aloud {state}")
+
+    def _toggle_text_view(self) -> None:
+        SETTINGS.text_view = self._text_view_item.IsChecked()
+        SETTINGS.save()
+        for i in range(self.notebook.GetPageCount()):
+            page = self.notebook.GetPage(i)
+            if isinstance(page, SessionPanel):
+                page.apply_view_mode()
+        if SETTINGS.text_view:
+            self._announce_setting(
+                "Responses are now a read-only text field, one row per line"
+            )
+        else:
+            self._announce_setting("Responses are now a list")
+
+    def _use_classic_view(self) -> None:
+        """One action to get the quiet, answer-only behaviour back."""
+        SETTINGS.live_rows = False
+        SETTINGS.speak_live = False
+        SETTINGS.save()
+        self._rows_item.Check(False)
+        self._speak_item.Check(False)
+        self._announce_setting(
+            "Classic view on. Nothing is shown or spoken until the whole response is ready."
+        )
+
+    def _announce_setting(self, text: str) -> None:
+        announce(text)
+        self._set_status_text(text)
+
     def _cycle_tab(self, direction: int) -> None:
         count = self.notebook.GetPageCount()
         if count <= 1:
@@ -1715,17 +3361,17 @@ class MainFrame(wx.Frame):
         if 0 <= idx < self.notebook.GetPageCount():
             self.notebook.SetSelection(idx)
 
-    def _open_other_folder(self) -> None:
-        """One-off: open a session in any folder the user browses to."""
-        with wx.DirDialog(
-            self,
-            "Choose a folder for the new session",
-            defaultPath=self._projects_folder or os.path.expanduser("~"),
-            style=wx.DD_DEFAULT_STYLE,
-        ) as dlg:
+    def _new_session(self) -> None:
+        """Open a session in a folder that is typed in or browsed to."""
+        dlg = NewSessionDialog(self, default_dir=self._projects_folder)
+        try:
             if dlg.ShowModal() != wx.ID_OK:
                 return
-            cwd = dlg.GetPath()
+            cwd = dlg.path
+        finally:
+            dlg.Destroy()
+        if not cwd:
+            return
         self._add_session(cwd)
         wx.CallAfter(announce, f"New session: {_short_label(cwd)}")
 
@@ -1746,54 +3392,6 @@ class MainFrame(wx.Frame):
         _save_config(cfg)
         wx.CallAfter(announce, f"Projects folder set to {_short_label(path)}")
         return path
-
-    def _new_session_from_project(self) -> None:
-        """Pick a project from the remembered Projects folder and open it."""
-        base = self._projects_folder
-        if not base or not os.path.isdir(base):
-            with wx.MessageDialog(
-                self,
-                "First choose your Projects folder — the folder that CONTAINS all your "
-                "project folders (for example your 'development' folder). After that "
-                "you'll pick a project from a list.\n\n"
-                "You can change it later from File menu, Set Projects Folder.",
-                "Set your Projects folder",
-                style=wx.OK | wx.CANCEL | wx.ICON_INFORMATION,
-            ) as info:
-                if info.ShowModal() != wx.ID_OK:
-                    return
-            base = self._set_projects_folder()
-            if not base:
-                return
-        # If the chosen folder holds no projects, the user probably picked a
-        # single project instead of the parent — let them choose again.
-        projects = _list_projects(base)
-        while not projects:
-            with wx.MessageDialog(
-                self,
-                f"No project folders were found inside:\n{base}\n\n"
-                "That usually means you picked a single project instead of the folder "
-                "that contains your projects. Choose a different Projects folder?",
-                "No projects found",
-                style=wx.YES_NO | wx.ICON_WARNING,
-            ) as warn:
-                if warn.ShowModal() != wx.ID_YES:
-                    return
-            base = self._set_projects_folder()
-            if not base:
-                return
-            projects = _list_projects(base)
-        names = [name for name, _ in projects]
-        dlg = wx.SingleChoiceDialog(self, f"Choose a project in {base}", "New Session", names)
-        try:
-            if dlg.ShowModal() != wx.ID_OK:
-                return
-            idx = dlg.GetSelection()
-        finally:
-            dlg.Destroy()
-        if 0 <= idx < len(projects):
-            self._add_session(projects[idx][1])
-            wx.CallAfter(announce, f"New session: {names[idx]}")
 
     def _close_current_session(self) -> None:
         if self.notebook.GetPageCount() <= 1:

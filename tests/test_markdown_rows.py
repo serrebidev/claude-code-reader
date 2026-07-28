@@ -153,12 +153,12 @@ def test_reassemble_returns_full_response():
     assert reassemble(rows, 1) == text
 
 
-def test_reassemble_falls_back_to_segments_without_header_payload():
+def test_reassemble_fences_code_rows_that_have_no_language():
     rows = [
         Row(kind="prose", label="a", payload="Alpha", response_number=2),
         Row(kind="code", label="b", payload="x=1", response_number=2),
     ]
-    assert reassemble(rows, 2) == "Alpha\n\nx=1"
+    assert reassemble(rows, 2) == "Alpha\n\n```\nx=1\n```"
 
 
 def test_mixed_document_order_is_preserved():
